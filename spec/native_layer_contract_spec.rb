@@ -32,9 +32,13 @@ RSpec.describe "the native-layer contract" do
       unless windows_host
         # synthesize a vendor cell for THIS platform so the ordering
         # is observable (the dir need not carry a loadable binary —
-        # the env override wins long before anything dlopens)
+        # the env override wins long before anything dlopens). Only a
+        # cell ABSENT before the spec is the spec's to remove below: a
+        # dev checkout may carry the real `rake vendor:local` binary
+        # here, and the unconditional rm_rf deleted it (#445's setup)
         platform = Yeptris::FFI.vendor_platforms_for(RUBY_PLATFORM).first
         vendor_dir = File.expand_path("../lib/yeptris/vendor/#{platform}", __dir__)
+        created_vendor_dir = !File.exist?(vendor_dir)
         FileUtils.mkdir_p(vendor_dir)
       end
       begin
@@ -51,8 +55,10 @@ RSpec.describe "the native-layer contract" do
         expect(candidates.last).to eq("yeptris")
       ensure
         # the fixture cell is the spec's own creation — remove it so
-        # a dev checkout gains no stray vendor tree
-        FileUtils.rm_rf(vendor_dir) unless windows_host
+        # a dev checkout gains no stray vendor tree (a cell that was
+        # already there is the checkout's: #445's setup lost its
+        # vendored engine to this rm_rf)
+        FileUtils.rm_rf(vendor_dir) if created_vendor_dir && !windows_host
       end
     end
 

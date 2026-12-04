@@ -2,7 +2,13 @@
 /* json_ruby.c — fused RFC 8259 → Ruby VALUE (TODO.restructure/22). */
 #include <ruby.h>
 /* rb_hash_new_capa is Ruby 3.2+; older Rubies grow dynamically (the
- * FFI fallback stays correct on every minor either way). */
+ * FFI fallback stays correct on every minor either way).
+ * <ruby/version.h> is REQUIRED (yeptris-ruby#445): <ruby.h> alone does
+ * not define RUBY_API_VERSION_MAJOR (verified with cc -E on 3.4 and
+ * 4.0 — the compiler said so at every build: "'RUBY_API_VERSION_MAJOR'
+ * is not defined, evaluates to 0"), so the branch always took
+ * rb_hash_new() and the exact-capacity allocation never ran. */
+#include <ruby/version.h>
 #if RUBY_API_VERSION_MAJOR > 3 || (RUBY_API_VERSION_MAJOR == 3 && RUBY_API_VERSION_MINOR >= 2)
 #define HASH_NEW_CAPA(n) rb_hash_new_capa(n)
 #else
