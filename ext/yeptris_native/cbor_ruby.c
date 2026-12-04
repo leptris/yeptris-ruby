@@ -7,7 +7,10 @@
  */
 #include <ruby.h>
 /* rb_hash_new_capa is Ruby 3.2+; older Rubies grow dynamically (the
- * json_ruby.c guard, verbatim). */
+ * json_ruby.c guard, verbatim — including its <ruby/version.h>
+ * requirement, yeptris-ruby#445: <ruby.h> alone leaves
+ * RUBY_API_VERSION_MAJOR undefined). */
+#include <ruby/version.h>
 #if RUBY_API_VERSION_MAJOR > 3 || (RUBY_API_VERSION_MAJOR == 3 && RUBY_API_VERSION_MINOR >= 2)
 #define HASH_NEW_CAPA(n) rb_hash_new_capa(n)
 #else

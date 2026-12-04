@@ -22,3 +22,5 @@ lib/yeptris/native_*.bundle
 lib/yeptris/native_*.so
 lib/yeptris/native_*.dll
 vendor/
+# the extconf-generated engine version header (a dev-tree build artifact)
+ext/yeptris_native/version.h

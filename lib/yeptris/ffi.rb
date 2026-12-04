@@ -161,11 +161,18 @@ module Yeptris
     # columns eager. The layout MUST mirror yeptris_json_tape — a stale
     # layout makes C write past the FFI buffer (a silent heap overflow
     # that only some allocators catch; the 0.6.9.1 windows crash).
+    # v0.6.104 (engine 8ed8ec20, #739): the trailing long-simple-key
+    # verdict pair — yeptris_parse_json_tape memsets sizeof(*tape) and
+    # tape_carve zeroes both fields on EVERY route, so a layout without
+    # them is two bytes short and every tape parse wrote two bytes past
+    # the FFI allocation (yeptris-ruby#445; spec/json_tape_layout_spec.rb
+    # pins the size against the engine header and watches the slack).
     class JsonTape < ::FFI::Struct
       layout :count, :size_t, :kinds, :pointer, :offs, :pointer,
              :lens, :pointer, :recs, :pointer, :_cols_ready, :int,
              :_rec_primary, :int, :int_min, :int64, :_src, :pointer,
-             :_srclen, :size_t, :_block, :pointer
+             :_srclen, :size_t, :_block, :pointer,
+             :_long_key_known, :uchar, :_long_key, :uchar
     end
 
     attach_function :yeptris_parse_json_tape, %i[pointer size_t pointer], :int
