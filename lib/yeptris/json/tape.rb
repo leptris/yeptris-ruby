@@ -155,12 +155,174 @@ module Yeptris
         ::Yeptris::Plan.walk_tape(self, plan)
       end
 
+      # The bulk column face (yeptris-ruby#445 — the js/rust lanes'
+      # `columns()` shape): ONE read per column. The same Columns
+      # object is returned on every call (the reads memoize).
+      def columns
+        ensure_alive!
+        @columns ||= Columns.new(self)
+      end
+
       # @api private — the raw FFI struct (Plan's tape-leg reader)
       attr_reader :c_ptr
 
       # @api private — the retained source (Plan's tape-leg reader
       # decodes string columns from it)
       attr_reader :source
+
+      # The bulk columns of a live tape (reached through {Tape#columns}).
+      # The *bytes readers are the zero-copy shape — one bulk read each,
+      # little-endian u32 for offs/lens — and the typed Arrays build on
+      # them. With the native materializer loaded the typed columns
+      # materialize in ONE C call each (the strings decode in C); without
+      # it the same reads happen here (identical results, slower).
+      #
+      #     cols = Yeptris::JSON::Tape.parse(json).columns
+      #     cols.count   # => the record count (record 0 is :doc)
+      #     cols.kinds   # => the kinds column as the record kind codes
+      #     cols.offs    # => the offsets column (spans; container links)
+      #     cols.lens    # => the lengths column
+      #     cols.ints    # => every :int record's Integer, in record order
+      #     cols.floats  # => every :float record's Float, in record order
+      #     cols.strs    # => every :str record's decoded String, in record order
+      #
+      # ints/floats cover the strict route's :int/:float records; the
+      # lenient route's deferred :num records classify per record
+      # through {Tape#value} and are not part of these columns.
+      class Columns
+        # Set when the bundle carries the C-side column reads.
+        NATIVE = (::Yeptris::Native.const_defined?(:TAPE_COLUMNS, false) rescue false)
+
+        # @api private — minted by Tape#columns
+        def initialize(tape)
+          @tape = tape
+          @c = tape.c_ptr
+          @source = tape.source
+          @count = tape.count
+        end
+
+        # The record count.
+        def count
+          ensure_alive!
+          @count
+        end
+        alias size count
+
+        # The kinds column's bytes (one per record) — ONE bulk read,
+        # zero-copy: a BINARY String of +count+ bytes.
+        def kinds_bytes
+          ensure_alive!
+          @kinds_bytes ||= @c[:kinds].read_bytes(@count)
+        end
+
+        # The offsets column's bytes — ONE bulk read: +count+ little-endian u32.
+        def offs_bytes
+          ensure_alive!
+          @offs_bytes ||= @c[:offs].read_bytes(@count * 4)
+        end
+
+        # The lengths column's bytes — ONE bulk read: +count+ little-endian u32.
+        def lens_bytes
+          ensure_alive!
+          @lens_bytes ||= @c[:lens].read_bytes(@count * 4)
+        end
+
+        # The kinds column as the record kind codes (Integer; 0 = :doc
+        # … 9 = :close — Tape::RECORD_KINDS' keys).
+        def kinds
+          @kinds ||= kinds_bytes.unpack("C*")
+        end
+
+        # The offsets column (span starts; container links).
+        def offs
+          @offs ||= offs_bytes.unpack("V*")
+        end
+
+        # The lengths column (span lengths).
+        def lens
+          @lens ||= lens_bytes.unpack("V*")
+        end
+
+        # Every :int record's Integer, in record order (exact Bignums —
+        # spans beyond int64 rebuild from their text, JSON.parse parity).
+        def ints
+          @ints ||= begin
+            ensure_alive!
+            if NATIVE
+              ::Yeptris::Native.tape_ints(@c.to_ptr.address)
+            else
+              ruby_numbers
+              @ints
+            end
+          end
+        end
+
+        # Every :float record's Float, in record order.
+        def floats
+          @floats ||= begin
+            ensure_alive!
+            if NATIVE
+              ::Yeptris::Native.tape_floats(@c.to_ptr.address)
+            else
+              ruby_numbers
+              @floats
+            end
+          end
+        end
+
+        # Every :str record's decoded String, in record order (escapes
+        # decoded, UTF-8) — keys and values alike, as the tape records
+        # them; the kinds column tells which records are keys.
+        def strs
+          @strs ||= begin
+            ensure_alive!
+            if NATIVE
+              ::Yeptris::Native.tape_strings(@c.to_ptr.address)
+            else
+              decode = ::Yeptris::JSON.method(:decode_span)
+              ks = kinds
+              os = offs
+              ls = lens
+              out = []
+              ks.each_index { |i| out << decode.call(@source, os[i], ls[i]) if ks[i] == 6 }
+              out
+            end
+          end
+        end
+
+        private
+
+        def ensure_alive!
+          return unless @tape.freed?
+
+          raise Error, "the tape was freed"
+        end
+
+        # ONE bulk convert pass, two bulk reads: the numbers of both
+        # kinds (the tape engine's own shape — JSON.walk_tape).
+        def ruby_numbers
+          n = @count
+          ivp = ::FFI::MemoryPointer.new(:int64, n, true)
+          dvp = ::FFI::MemoryPointer.new(:double, n, true)
+          ::Yeptris::FFI.yeptris_tape_convert(@c, 0, n, ivp, dvp)
+          iv = ivp.read_bytes(n * 8).unpack("q<*")
+          fv = dvp.read_bytes(n * 8).unpack("E*")
+          exact = !@c[:int_min].zero?
+          ints = []
+          floats = []
+          kinds.each_with_index do |k, i|
+            case k
+            when 4
+              ints << (exact ? Integer(@source.byteslice(offs[i], lens[i]), 10) : iv[i])
+            when 5
+              floats << fv[i]
+            end
+          end
+          @ints = ints
+          @floats = floats
+          nil
+        end
+      end
 
       private
 
