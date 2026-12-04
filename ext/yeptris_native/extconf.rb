@@ -58,6 +58,18 @@ elsif src_root.nil?
   write_dummy_makefile("yeptris: no engine headers for the materializer; the FFI ladder carries the load")
 else
   $INCFLAGS << " -I#{src_root}/include -I#{src_root}/yeptris"
+  # The dump face's float printer (yeptris-ruby#445): yep_d2s_json — the
+  # json-gem byte shape the engine's JSON writer runs (yeptris#651) —
+  # lives in emit/float/fpconv.c and is not exported from the shared
+  # library, so json_dump.c unity-includes the SAME source. A tree
+  # without the file builds with YEP_NO_D2S_JSON: the bundle registers
+  # no dump_json and JSON.dump keeps its FFI routes.
+  fpdir = File.join(src_root, "yeptris", "emit", "float")
+  if File.exist?(File.join(fpdir, "fpconv.c")) && File.exist?(File.join(fpdir, "api.h"))
+    $INCFLAGS << " -I#{fpdir}"
+  else
+    $CFLAGS << " -DYEP_NO_D2S_JSON"
+  end
   %w[build-validate/generated build/generated].each do |g|
     d = File.join(File.dirname(src_root), g)
     $INCFLAGS << " -I#{d}" if File.directory?(d)

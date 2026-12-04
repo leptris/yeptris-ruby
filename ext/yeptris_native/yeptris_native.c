@@ -231,6 +231,15 @@ static const YeptrisVisitVTable k_vt = {
 /* fused JSON→Ruby (json_ruby.c) — no vtable, beats JSON.parse */
 VALUE yep_rb_parse_json(const char* p, size_t len, int strict_dup);
 VALUE yep_rb_cbor_load(const char* p, size_t len, int strict);
+/* fused Ruby→JSON (json_dump.c, yeptris-ruby#445) — the dump mirror */
+VALUE yep_rb_dump_json(VALUE obj);
+
+#ifndef YEP_NO_D2S_JSON
+static VALUE native_dump_json(VALUE self, VALUE obj) {
+    (void)self;
+    return yep_rb_dump_json(obj);
+}
+#endif
 
 static VALUE ctx_result(rb_ctx* c, YeptrisStatus st) {
     if (st != YEPTRIS_OK || c->failed) {
@@ -450,6 +459,25 @@ static VALUE native_self_check_body(VALUE unused) {
     if (c == Qundef || !RB_TYPE_P(c, T_HASH)) return Qfalse;
     VALUE one = rb_hash_lookup(c, rb_str_new_cstr("k"));
     if (!RB_INTEGER_TYPE_P(one) || !rb_eql(one, INT2FIX(1))) return Qfalse;
+
+#ifndef YEP_NO_D2S_JSON
+    /* dump (yeptris-ruby#445): the escape table's three marked bytes
+     * in one string — quote, backslash, a C0 control — and the two
+     * that must stay raw (0x7F, '/'). The #445 differential caught the
+     * positional table with the backslash one slot off; the bytes are
+     * pinned here so that can never load again. */
+    static const char in[] = {'"', '\\', '\x1F', '\x7F', '/'};
+    static const char want[] = {'"',    '\\', '"',  '\\', '\\', '\\', 'u', '0',
+                                '0',    '1',  'f',  '\x7F', '/',  '"'};
+    VALUE d = yep_rb_dump_json(rb_utf8_str_new(in, (long)sizeof(in)));
+    if (!RB_TYPE_P(d, T_STRING) || RSTRING_LEN(d) != (long)sizeof(want) ||
+        memcmp(RSTRING_PTR(d), want, sizeof(want)) != 0) {
+        return Qfalse;
+    }
+    /* the round trip: the load face reads the dump face's bytes back */
+    VALUE back = yep_rb_parse_json(RSTRING_PTR(d), (size_t)RSTRING_LEN(d), 0);
+    if (!RB_TYPE_P(back, T_STRING) || memcmp(RSTRING_PTR(back), in, sizeof(in)) != 0) return Qfalse;
+#endif
     return Qtrue;
 }
 
@@ -499,6 +527,19 @@ RUBY_FUNC_EXPORTED void Init_native(void) {
     rb_define_singleton_method(mNat, "shape_mode", native_shape_mode, 0);
     rb_define_singleton_method(mNat, "shape_mode=", native_shape_mode_set, 1);
     rb_define_singleton_method(mNat, "scan_time", native_scan_time, 2);
+    /* The dump face (yeptris-ruby#445): registered only when the
+     * engine's float printer compiled in (emit/float/fpconv.c rides
+     * the vendored tree; an older tree without it builds the bundle
+     * with YEP_NO_D2S_JSON and JSON.dump keeps its FFI routes). The
+     * capability const is the binding's probe — the leptris bridge's
+     * copy of this ext may define Yeptris::Native first without the
+     * face (the #336 co-init law), so the method alone proves nothing. */
+#ifndef YEP_NO_D2S_JSON
+    rb_define_singleton_method(mNat, "dump_json", native_dump_json, 1);
+    if (!rb_const_defined_at(mNat, rb_intern("DUMP_JSON"))) {
+        rb_define_const(mNat, "DUMP_JSON", Qtrue);
+    }
+#endif
     /* the leptris bridge vendors this same ext (leptris's
      * lib/leptris/xml/native_3_3.so), so both gems can co-initialize
      * in one process: the second init re-ran rb_define_const and

@@ -1,0 +1,136 @@
+# frozen_string_literal: true
+
+# yeptris-ruby#445 — the native dump face (Native.dump_json): ONE C walk
+# of the host tree writing JSON.generate's compact shape into a byte
+# buffer (the load materializer's mirror). The contract is the FFI
+# routes': every fixture must dump byte-identically to the routes that
+# run without the bundle (marshal -> yeptris_json_from_marshal, and the
+# per-node place_obj walk), and the error surface stays the documented
+# DumpError (never a C stack overflow on a cyclic host).
+
+require "spec_helper"
+require "date"
+require "time"
+require "json"
+
+RSpec.describe "Yeptris::JSON.dump (the native face, yeptris-ruby#445)",
+              if: ::Yeptris::JSON::NATIVE_DUMP do
+  # Force the FFI routes for the reference bytes: the parity spec's
+  # own pattern (remove the Native const around the example).
+  def dump_via_ffi_routes(obj)
+    had_native = defined?(::Yeptris::Native)
+    native_const = ::Yeptris::Native if had_native
+    ::Yeptris.send(:remove_const, :Native) if had_native
+    ::Yeptris::JSON.dump(obj)
+  ensure
+    ::Yeptris.const_set(:Native, native_const) if had_native
+  end
+
+  CORPUS = [
+    nil, true, false, 0, -1, 2**40, -(2**70), 3.5, -0.0, 1e-7, 1e16, 1e23, 0.1 + 0.2, 5e-324,
+    "", "plain", "esc\"\\\n\t\x00\x1f\x7f/", "é日本語🎉", "\xFF\xFE".b, (0..0x1F).map(&:chr).join,
+    [], {}, [[]], [{ "a" => [] }], [[[[[[{ "x" => [[1]] }]]]]]],
+    { "a" => 1, "b" => [true, nil, "x"], "c" => { "d" => [] }, "q" => "42" },
+    { :sym => :"quoted sym", "s" => [:x, :y] },
+    { 1 => 2, 1.5 => nil, true => false, nil => 0 },
+    { "t" => Time.utc(2024, 1, 2, 3, 4, 5), "d" => Date.new(2024, 1, 2) },
+    [Float::NAN, Float::INFINITY, -Float::INFINITY],
+    (1..200).map { |i| { "id" => i, "name" => "User #{i}", "score" => i * 1.5, "tags" => %w[a b c],
+                         "meta" => { "deep" => { "x" => [i, nil, true] } } } },
+  ].freeze
+
+  it "exists as the probe the dump route keys on" do
+    expect(::Yeptris::Native).to respond_to(:dump_json) if defined?(::Yeptris::Native)
+    expect(::Yeptris::JSON::NATIVE_DUMP).to be(true)
+  end
+
+  it "is byte-identical to the FFI routes on the corpus" do
+    CORPUS.each do |obj|
+      expect(::Yeptris::JSON.dump(obj)).to eq(dump_via_ffi_routes(obj)), obj.inspect[0, 60]
+    end
+  end
+
+  it "matches JSON.generate where the gem defines parity (the json_dump_spec corpus)" do
+    objs = [{}, [], "", "plain", "esc\"\\\n\t/", "42", "true", 0, -1, 9_223_372_036_854_775_807,
+             -9_223_372_036_854_775_808, 3.5, -0.0, 1e-3, true, false, nil,
+             { "a" => 1, "b" => [true, nil, "x"], "c" => { "d" => [] } }, [({ "k" => :sym }), nil, [[]]]]
+    objs.each { |obj| expect(::Yeptris::JSON.dump(obj)).to eq(JSON.generate(obj)) }
+  end
+
+  it "round-trips through load" do
+    obj = { "id" => 7, "name" => "alpha", "vals" => [1, 2.5, true, nil], "ok" => false }
+    expect(::Yeptris::JSON.load(::Yeptris::JSON.dump(obj))).to eq(obj)
+  end
+
+  it "answers a UTF-8 string with no trailing newline" do
+    out = ::Yeptris::JSON.dump({ "k" => "é" })
+    expect(out.encoding).to eq(Encoding::UTF_8)
+    expect(out).not_to end_with("\n")
+  end
+
+  it "rejects unsupported objects with the documented DumpError" do
+    expect { ::Yeptris::JSON.dump(Object.new) }
+      .to raise_error(::Yeptris::JSON::DumpError, /cannot dump Object: unsupported object/)
+    expect { ::Yeptris::JSON.dump([1, { "a" => [proc {}] }]) }
+      .to raise_error(::Yeptris::JSON::DumpError, /cannot dump Proc/)
+  end
+
+  it "answers DumpError on a cyclic host instead of walking the C stack" do
+    cyc = {}
+    cyc["self"] = cyc
+    expect { ::Yeptris::JSON.dump(cyc) }
+      .to raise_error(::Yeptris::JSON::DumpError, /nested deeper than/)
+    ary = []
+    ary << ary
+    expect { ::Yeptris::JSON.dump(ary) }.to raise_error(::Yeptris::JSON::DumpError)
+  end
+
+  it "dumps an acyclic structure nested below the cap" do
+    deep = 1
+    999.times { deep = [deep] }
+    out = ::Yeptris::JSON.dump(deep)
+    expect(out.bytesize).to eq(999 + 1 + 999)
+  end
+
+  it "keeps pretty on the per-node route" do
+    expect(::Yeptris::JSON.dump({ "a" => [1] }, pretty: true)).to eq("{\n  \"a\": [\n    1\n  ]\n}")
+  end
+
+  # The marshal route JSON.dump rode before this face answered these
+  # with whatever Marshal.dump raised (a TypeError leaking from the
+  # route's own plumbing) or, for anonymous subclasses of the core
+  # types, refused them outright — none of which was the documented
+  # contract (place_obj: DumpError "cannot dump X: unsupported object").
+  # The native route answers the contract; each change is pinned here.
+  describe "behavior changes from the marshal route (#445)" do
+    it "Proc: DumpError, not Marshal's TypeError" do
+      expect { ::Yeptris::JSON.dump({ "p" => proc {} }) }
+        .to raise_error(::Yeptris::JSON::DumpError, /cannot dump Proc: unsupported object/)
+    end
+
+    it "IO: DumpError, not Marshal's TypeError" do
+      expect { ::Yeptris::JSON.dump($stdout) }
+        .to raise_error(::Yeptris::JSON::DumpError, /cannot dump IO: unsupported object/)
+    end
+
+    it "a cyclic host: DumpError at the depth cap, not SystemStackError" do
+      cyc = {}
+      cyc["self"] = cyc
+      expect { ::Yeptris::JSON.dump(cyc) }
+        .to raise_error(::Yeptris::JSON::DumpError, /nested deeper than 1000/)
+    end
+
+    it "anonymous subclasses of the core types dump as their core type (place_obj's contract)" do
+      expect(::Yeptris::JSON.dump({ "k" => Class.new(String).new("sub") })).to eq('{"k":"sub"}')
+      h = Class.new(Hash).new
+      h["a"] = 1
+      expect(::Yeptris::JSON.dump(h)).to eq('{"a":1}')
+      expect(::Yeptris::JSON.dump(Class.new(Array).new([1, 2]))).to eq("[1,2]")
+      # a NAMED subclass matches the FFI routes' bytes (the marshal route
+      # refused only the anonymous ones — Marshal's rule, not the gem's)
+      named = stub_const("YeptrisSpecNamedArray", Class.new(Array))
+      expect(::Yeptris::JSON.dump(named.new([1, 2]))).to eq("[1,2]")
+      expect(dump_via_ffi_routes(named.new([1, 2]))).to eq("[1,2]")
+    end
+  end
+end

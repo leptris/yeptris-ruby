@@ -98,6 +98,23 @@ regression. `:start` (in-window collection) measured 8x — dead.
    validator gates, then the value records convert without the Psych
    quirk table — exact parity with engine 1, spec-pinned.
 
+Generation (`Yeptris::JSON.dump`) mirrors the ladder (#445): with the
+materializer loaded, ONE C walk of the host tree writes
+`JSON.generate`'s compact shape into a byte buffer — floats through
+the engine's own printer (compiled into the bundle), strings escaped
+with the engine writer's minimal set, `Date`/`Time` as iso8601,
+`NaN`/`Infinity` as the quoted words — and the caller receives ONE
+String (2.05 ms -> 0.35 ms on the 1000-record users document, ruby
+4.0.7 / darwin arm64, vs `JSON.generate` 0.28 ms). Without it the
+marshal route (`Marshal.dump` bytes -> `yeptris_json_from_marshal`)
+carries the dump; `pretty:` always rides the per-node builder.
+Byte parity with the FFI routes is spec-pinned
+(`spec/json_native_dump_spec.rb`), including the error contract:
+unsupported objects, cyclic hosts (depth-capped) and Marshal-undumpable
+hosts all answer `Yeptris::JSON::DumpError` — the per-node route's
+documented class — where the marshal route leaked Marshal's own
+`TypeError`/`SystemStackError`.
+
 The committed profile (`benchmark/json_profile.rb`) is the fair
 benchmark of record — any performance claim runs through it.
 
