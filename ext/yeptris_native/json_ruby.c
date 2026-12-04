@@ -48,6 +48,8 @@ typedef struct {
 
 static VALUE jr_value(jr* j);
 static VALUE jr_object_body(jr* j, VALUE h_pre);
+static int jr_dup_after_bulk(jr* j, VALUE h, size_t landed, size_t pn, const VALUE* pv);
+static VALUE jr_find_dup(size_t pn, const VALUE* pv);
 
 static void jr_ws(jr* j) {
     while (j->i < j->len) {
@@ -202,6 +204,7 @@ static VALUE jr_object_body(jr* j, VALUE h_pre) {
     VALUE pairs[64];
     VALUE* pv = pairs;
     size_t pcap = 64, pn = 0, heap_cap = 0;
+    size_t landed = 0; /* pairs already placed in h_pre (flushes, aset) */
     int aset_rest = 0;
     for (;;) {
         jr_ws(j);
@@ -213,7 +216,22 @@ static VALUE jr_object_body(jr* j, VALUE h_pre) {
         j->i++;
         VALUE val = jr_value(j);
         if (j->err) goto out;
-        if (yep_ins_mode == YEP_INS_ASET || j->strict_dup || aset_rest) {
+        if (yep_ins_mode != YEP_INS_ASET && !aset_rest && pn + 2 <= pcap) {
+            pv[pn++] = key;
+            pv[pn++] = val;
+        } else {
+            if (!aset_rest && yep_ins_mode != YEP_INS_ASET) {
+                /* buffer full: flush what is staged (no heap staging —
+                 * see the #279 note above); THIS pair and the rest of
+                 * the object ride aset — no continue here, the
+                 * delimiter scan below must still run */
+                VALUE h = (h_pre == Qundef) ? (h_pre = HASH_NEW_CAPA((long)(pn / 2) + 8)) : h_pre;
+                rb_hash_bulk_insert((long)pn, (const VALUE*)pv, h);
+                if (jr_dup_after_bulk(j, h, landed, pn, pv)) goto out;
+                landed += pn / 2;
+                pn = 0;
+                aset_rest = 1;
+            }
             VALUE h = h_pre == Qundef ? (h_pre = HASH_NEW_CAPA(8)) : h_pre;
             if (j->strict_dup && !NIL_P(rb_hash_aref(h, key))) {
                 j->err = -3;
@@ -221,23 +239,7 @@ static VALUE jr_object_body(jr* j, VALUE h_pre) {
                 goto out;
             }
             rb_hash_aset(h, key, val);
-        } else {
-            if (pn + 2 > pcap) {
-                /* buffer full: flush what is staged (no heap staging —
-                 * see the #279 note above); THIS pair and the rest of
-                 * the object ride aset — no continue here, the
-                 * delimiter scan below must still run */
-                VALUE h = (h_pre == Qundef) ? (h_pre = HASH_NEW_CAPA((long)(pn / 2) + 8)) : h_pre;
-                rb_hash_bulk_insert((long)pn, (const VALUE*)pv, h);
-                pn = 0;
-                aset_rest = 1;
-            }
-            if (aset_rest) {
-                rb_hash_aset(h_pre, key, val);
-            } else {
-                pv[pn++] = key;
-                pv[pn++] = val;
-            }
+            landed++;
         }
         jr_ws(j);
         if (j->i >= j->len) { j->err = -2; goto out; }
@@ -245,19 +247,49 @@ static VALUE jr_object_body(jr* j, VALUE h_pre) {
         if (j->p[j->i] == '}') { j->i++; break; }
         j->err = -2; goto out;
     }
-    if (yep_ins_mode == YEP_INS_BULK) {
-        VALUE h = (h_pre == Qundef) ? HASH_NEW_CAPA((long)(pn / 2)) : h_pre;
+    if (pn > 0) {
+        VALUE h = (h_pre == Qundef) ? (h_pre = HASH_NEW_CAPA((long)(pn / 2))) : h_pre;
         rb_hash_bulk_insert((long)pn, (const VALUE*)pv, h);
-        if (pv != pairs) { free(pv); }
-        j->depth--;
-        return h;
+        if (jr_dup_after_bulk(j, h, landed, pn, pv)) goto out;
     }
-    if (h_pre == Qundef) { h_pre = HASH_NEW_CAPA(8); }
+    if (pv != pairs) { free(pv); }
+    j->depth--;
+    return h_pre;
 out:
     if (pv != pairs) { free(pv); (void)heap_cap; }
     if (j->err) return Qnil;
     j->depth--;
     return h_pre;
+}
+
+/* The strict-dup verdict on a bulk-inserted batch (yeptris-ruby#445):
+ * rb_hash_bulk_insert is last-wins, so a duplicate key collapses
+ * entries — one rb_hash_num_entries compare against the pairs that
+ * landed settles it in O(1), the shape of json 3.1.0's own parser
+ * (json_decode_object). This replaces the per-pair rb_hash_aref the
+ * strict route paid on EVERY pair: 0.19 ms of the 0.80 ms users-doc
+ * parse (json >= 3 resolves strict by default). The offending key is
+ * located only on the error path. Returns nonzero when j->err is set. */
+static int jr_dup_after_bulk(jr* j, VALUE h, size_t landed, size_t pn, const VALUE* pv) {
+    if (!j->strict_dup || (size_t)RHASH_SIZE(h) == landed + pn / 2) {
+        return 0;
+    }
+    j->err = -3;
+    j->dup_key = jr_find_dup(pn, pv);
+    return 1;
+}
+
+/* The first key that repeats in a bulk batch (error path only). */
+static VALUE jr_find_dup(size_t pn, const VALUE* pv) {
+    VALUE set = HASH_NEW_CAPA((long)(pn / 2));
+    for (size_t i = 0; i + 1 < pn; i += 2) {
+        long before = (long)RHASH_SIZE(set);
+        rb_hash_aset(set, pv[i], Qtrue);
+        if ((long)RHASH_SIZE(set) == before) {
+            return pv[i];
+        }
+    }
+    return Qnil;
 }
 
 static VALUE jr_array(jr* j) {
@@ -407,8 +439,11 @@ VALUE yep_rb_parse_json(const char* p, size_t len, int strict_dup) {
     if (yep_gc_mode == YEP_GC_START && j.err == 0) rb_gc_start();
     if (j.err == -1) rb_raise(rb_eNoMemError, "yeptris native json");
     if (j.err == -3) {
-        rb_raise(rb_path2class("Yeptris::ParseError"), "duplicate key \"%s\" in JSON object",
-                 RSTRING_PTR(j.dup_key));
+        if (RB_TYPE_P(j.dup_key, T_STRING)) {
+            rb_raise(rb_path2class("Yeptris::ParseError"), "duplicate key \"%s\" in JSON object",
+                     RSTRING_PTR(j.dup_key));
+        }
+        rb_raise(rb_path2class("Yeptris::ParseError"), "duplicate key in JSON object");
     }
     if (j.err != 0) {
         /* the tape engine's wording ("not strict JSON at byte N") so
