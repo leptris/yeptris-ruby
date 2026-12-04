@@ -377,14 +377,27 @@ module Yeptris
     # and null stay plain), Symbols become their name.
     class DumpError < Error; end
 
+    # yeptris-ruby#445: the native dump face — ONE C walk of the host
+    # tree writes JSON.generate's compact shape straight into a byte
+    # buffer (the load materializer's mirror; floats ride the engine's
+    # own printer, compiled into the bundle). The capability const is
+    # the probe: the leptris bridge's copy of the ext may define
+    # Yeptris::Native first WITHOUT the face (the #336 co-init law),
+    # and a tree without the printer builds with YEP_NO_D2S_JSON. The
+    # module is re-checked per call (the load path's own idiom): specs
+    # force the FFI routes by removing the const (json_parity_spec).
+    NATIVE_DUMP = (::Yeptris::Native.const_defined?(:DUMP_JSON, false) rescue false)
+
     def dump(obj, pretty: false, indent: "  ")
-      # yeptris-ruby#322: the marshal route — Marshal.dump walks the
-      # host tree IN C (3.3 ms vs place_obj's 12.3 ms on the 200 KB
-      # corpus) and the engine's marshal reader emits JSON from those
-      # bytes in one call. The per-node place_obj walk remains for
-      # pretty (the reader emits compact/spaced only), for engines
-      # without the face, and for marshal-undumpable hosts.
       unless pretty
+        return ::Yeptris::Native.dump_json(obj) if NATIVE_DUMP && defined?(::Yeptris::Native)
+
+        # yeptris-ruby#322: the marshal route — Marshal.dump walks the
+        # host tree IN C (3.3 ms vs place_obj's 12.3 ms on the 200 KB
+        # corpus) and the engine's marshal reader emits JSON from those
+        # bytes in one call. The per-node place_obj walk remains for
+        # pretty (the reader emits compact/spaced only), for engines
+        # without the face, and for marshal-undumpable hosts.
         r = marshal_json_dump(obj)
         return r unless r.nil?
       end
