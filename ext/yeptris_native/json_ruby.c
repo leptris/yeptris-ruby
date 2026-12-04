@@ -21,6 +21,7 @@
 #include <string.h>
 #include "parse/scalars.h"
 #include <yeptris/visit.h>
+#include <yeptris/tape.h> /* the columnar face's bulk reads (#445) */
 #include "scan/json.h"
 
 #define YEP_JR_MAX 1000
@@ -452,4 +453,141 @@ VALUE yep_rb_parse_json(const char* p, size_t len, int strict_dup) {
         rb_raise(rb_path2class("Yeptris::ParseError"), "not strict JSON at byte %zu", j.i);
     }
     return v;
+}
+
+/* ---- the columnar face's bulk reads (yeptris-ruby#445) ---------------
+ * ONE call per typed column: the C side walks the kinds column and
+ * materializes only the records of that kind, so a column read costs
+ * the materialization of its own values — the Ruby-side walk paid a
+ * per-record decode_span (9 ms on the users document for 15k strings;
+ * these land the same strings in ~0.3 ms). Spans borrow the source
+ * (the tape's own contract): the tape and its source must be alive,
+ * which Tape#columns guarantees from the Ruby side. The string shapes
+ * are json_ruby.c's: the token cache for short strings, UTF-8, escapes
+ * through yep_finish_double_into. */
+
+static size_t jr_tape_count_kind(const yeptris_json_tape* t, uint8_t k) {
+    size_t n = 0;
+    for (size_t i = 0; i < t->count; i++) {
+        n += (t->kinds[i] == k);
+    }
+    return n;
+}
+
+/* ivals/dvals scratch for the convert pass; NULL on OOM (raises). */
+static void* jr_tape_scratch(size_t n) {
+    void* p = malloc((n ? n : 1) * sizeof(int64_t));
+    if (p == NULL) {
+        rb_raise(rb_eNoMemError, "yeptris native tape column");
+    }
+    return p;
+}
+
+static void jr_tape_convert(yeptris_json_tape* t, int64_t* iv, double* dv) {
+    size_t n = t->count;
+    if (n == 0) {
+        return;
+    }
+    if (yeptris_tape_convert(t, 0, n, iv, dv) == SIZE_MAX) {
+        free(iv);
+        free(dv);
+        rb_raise(rb_path2class("Yeptris::JSON::Tape::Error"), "yeptris: tape convert failed");
+    }
+}
+
+VALUE yep_rb_tape_ints(yeptris_json_tape* t, const char* p) {
+    size_t n = t->count;
+    VALUE ary = rb_ary_new_capa((long)jr_tape_count_kind(t, YEP_T_INT));
+    if (n == 0) {
+        return ary;
+    }
+    int64_t* iv = (int64_t*)jr_tape_scratch(n);
+    jr_tape_convert(t, iv, NULL);
+    /* any integer text beyond int64: every INT rebuilds from its span
+     * (exact Bignum, JSON.parse parity — int_min is convert's discovery) */
+    int exact = t->int_min != 0;
+    char buf[1100];
+    for (size_t i = 0; i < n; i++) {
+        if (t->kinds[i] != YEP_T_INT) {
+            continue;
+        }
+        if (!exact) {
+            rb_ary_push(ary, LL2NUM(iv[i]));
+            continue;
+        }
+        size_t len = t->lens[i];
+        if (len < sizeof(buf)) {
+            memcpy(buf, p + t->offs[i], len);
+            buf[len] = '\0';
+            rb_ary_push(ary, rb_cstr_to_inum(buf, 10, TRUE));
+        } else {
+            /* absurd lengths degrade to the approximate double */
+            rb_ary_push(ary, DBL2NUM((double)iv[i]));
+        }
+    }
+    free(iv);
+    return ary;
+}
+
+VALUE yep_rb_tape_floats(yeptris_json_tape* t) {
+    size_t n = t->count;
+    VALUE ary = rb_ary_new_capa((long)jr_tape_count_kind(t, YEP_T_FLOAT));
+    if (n == 0) {
+        return ary;
+    }
+    double* dv = (double*)jr_tape_scratch(n);
+    jr_tape_convert(t, NULL, dv);
+    for (size_t i = 0; i < n; i++) {
+        if (t->kinds[i] == YEP_T_FLOAT) {
+            rb_ary_push(ary, DBL2NUM(dv[i]));
+        }
+    }
+    free(dv);
+    return ary;
+}
+
+VALUE yep_rb_tape_strings(yeptris_json_tape* t, const char* p) {
+    size_t cnt = jr_tape_count_kind(t, YEP_T_STR);
+    VALUE ary = rb_ary_new_capa((long)cnt);
+    if (cnt == 0) {
+        return ary;
+    }
+    jr j;
+    memset(&j, 0, sizeof(j));
+    j.enc = rb_utf8_encoding();
+    for (size_t i = 0; i < t->count; i++) {
+        if (t->kinds[i] != YEP_T_STR) {
+            continue;
+        }
+        uint32_t off = t->offs[i];
+        uint32_t len = t->lens[i];
+        const char* sp;
+        long sl;
+        if (memchr(p + off, '\\', len) != NULL) {
+            /* the decoded span never exceeds its raw length */
+            if ((size_t)len + 1 > j.scratch_cap) {
+                size_t cap = j.scratch_cap ? j.scratch_cap : 64;
+                while (cap < (size_t)len + 1) cap *= 2;
+                char* ns = realloc(j.scratch, cap);
+                if (ns == NULL) {
+                    free(j.scratch);
+                    rb_raise(rb_eNoMemError, "yeptris native tape column");
+                }
+                j.scratch = ns;
+                j.scratch_cap = cap;
+            }
+            sl = (long)yep_finish_double_into(p, off, off + len, j.scratch, len);
+            sp = j.scratch;
+        } else {
+            sp = p + off;
+            sl = (long)len;
+        }
+        if (yep_cache_mode == YEP_CACHE_ON && sl <= 24) {
+            rb_ary_push(ary, jr_cached(&j, sp, sl));
+        } else {
+            rb_ary_push(ary, rb_enc_str_new(sp, sl, j.enc));
+        }
+    }
+    free(j.scratch);
+    return ary;
 }

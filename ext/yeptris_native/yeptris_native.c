@@ -14,6 +14,7 @@
 #include <yeptris/api.h>
 #include <yeptris/error.h>
 #include <yeptris/resolve.h>
+#include <yeptris/tape.h>
 #include <yeptris/visit.h>
 
 #define YEP_RB_MAX_DEPTH 1024
@@ -240,6 +241,35 @@ static VALUE native_dump_json(VALUE self, VALUE obj) {
     return yep_rb_dump_json(obj);
 }
 #endif
+
+/* the columnar face's bulk reads (json_ruby.c, yeptris-ruby#445): the
+ * tape arrives as its FFI struct address (Tape#c_ptr.address) — the
+ * bundle is compiled against the vendored engine's tape.h, so it reads
+ * the SAME struct the FFI layout mirrors (spec/json_tape_layout_spec) */
+VALUE yep_rb_tape_ints(yeptris_json_tape* t, const char* p);
+VALUE yep_rb_tape_floats(yeptris_json_tape* t);
+VALUE yep_rb_tape_strings(yeptris_json_tape* t, const char* p);
+
+static yeptris_json_tape* native_tape_ptr(VALUE addr) {
+    return (yeptris_json_tape*)(uintptr_t)NUM2ULL(addr);
+}
+
+static VALUE native_tape_ints(VALUE self, VALUE addr) {
+    (void)self;
+    yeptris_json_tape* t = native_tape_ptr(addr);
+    return yep_rb_tape_ints(t, (const char*)t->_src);
+}
+
+static VALUE native_tape_floats(VALUE self, VALUE addr) {
+    (void)self;
+    return yep_rb_tape_floats(native_tape_ptr(addr));
+}
+
+static VALUE native_tape_strings(VALUE self, VALUE addr) {
+    (void)self;
+    yeptris_json_tape* t = native_tape_ptr(addr);
+    return yep_rb_tape_strings(t, (const char*)t->_src);
+}
 
 static VALUE ctx_result(rb_ctx* c, YeptrisStatus st) {
     if (st != YEPTRIS_OK || c->failed) {
@@ -526,6 +556,16 @@ RUBY_FUNC_EXPORTED void Init_native(void) {
     rb_define_singleton_method(mNat, "cache_mode=", native_cache_mode_set, 1);
     rb_define_singleton_method(mNat, "shape_mode", native_shape_mode, 0);
     rb_define_singleton_method(mNat, "shape_mode=", native_shape_mode_set, 1);
+    /* The columnar face's bulk reads (yeptris-ruby#445): one call per
+     * typed column over a live tape. The capability const is the
+     * binding's probe (the #336 co-init law: the method alone proves
+     * nothing when another gem's copy of this ext defined Native). */
+    rb_define_singleton_method(mNat, "tape_ints", native_tape_ints, 1);
+    rb_define_singleton_method(mNat, "tape_floats", native_tape_floats, 1);
+    rb_define_singleton_method(mNat, "tape_strings", native_tape_strings, 1);
+    if (!rb_const_defined_at(mNat, rb_intern("TAPE_COLUMNS"))) {
+        rb_define_const(mNat, "TAPE_COLUMNS", Qtrue);
+    }
     rb_define_singleton_method(mNat, "scan_time", native_scan_time, 2);
     /* The dump face (yeptris-ruby#445): registered only when the
      * engine's float printer compiled in (emit/float/fpconv.c rides
