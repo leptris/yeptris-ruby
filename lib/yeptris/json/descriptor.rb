@@ -206,11 +206,17 @@ class Yeptris::JSON::Descriptor
           nulls = ::Yeptris::FFI.yeptris_plan_result_nulls(raw, c).read_bytes(rows).unpack("C*")
           base = ::FFI::Pointer.new(::Yeptris::FFI.yeptris_plan_result_strs(raw, c))
           stride = ::Yeptris::FFI::PlanStr.size
+          # Ractor boundary (#463, the #456 law): the per-row (p,len)
+          # read goes by the frozen offsets — never Struct#[], whose
+          # per-layout field cache tears under parallel Ractors.
+          soff = ::Yeptris::FFI::PLAN_STR_OFFSET
           columns[name] = Array.new(rows) do |i|
             next nil if nulls[i] == 1
 
-            v = ::Yeptris::FFI::PlanStr.new(base + i * stride)
-            v[:p].read_bytes(v[:len]).force_encoding(Encoding::UTF_8)
+            rec = base + i * stride
+            rec.get_pointer(soff[:p])
+               .read_bytes(::Yeptris::FFI.read_c_size_t(rec, soff[:len]))
+               .force_encoding(Encoding::UTF_8)
           end
         else
           columns[name] = read_column(raw, c, kind, rows, nil)

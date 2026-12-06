@@ -166,31 +166,39 @@ module Yeptris
 
     def run(source, schema_id, plans, capacity) # rubocop:disable Metrics/MethodLength
       n = plans.length
+      # Ractor boundary (#463, the #456 law): every node/column write
+      # and the drain's reads go by the FROZEN offsets, never
+      # Struct#[]=/#[] — ffi's per-layout field cache tears under
+      # parallel Ractors. The wires/data_ptrs arrays anchor the Ruby
+      # MemoryPointers for the C call's lifetime (put_pointer stores a
+      # raw address, no GC reference).
+      doff = FFI::DESC_NODE_OFFSET
+      coff = FFI::SCHEMA_COLUMN_OFFSET
       desc_buf = ::FFI::MemoryPointer.new(FFI::DescNode, n, true)
       wires = []
       plans.each_with_index do |p, i|
-        node = FFI::DescNode.new(desc_buf + i * FFI::DescNode.size)
+        node = desc_buf + i * FFI::DescNode.size
         if p[:wire]
           wires << (wire = ::FFI::MemoryPointer.from_string(p[:wire]))
-          node[:wire_name] = wire
+          node.put_pointer(doff[:wire_name], wire)
         end
-        node[:kind] = p[:kind]
-        node[:type_tag] = p[:type]
-        node[:flags] = p[:flags]
-        node[:child_index] = p[:child_index]
-        node[:child_count] = p[:child_count]
-        node[:reserved] = 0
+        node.put_uint8(doff[:kind], p[:kind])
+        node.put_uint8(doff[:type_tag], p[:type])
+        node.put_uint16(doff[:flags], p[:flags])
+        node.put_uint32(doff[:child_index], p[:child_index])
+        node.put_uint32(doff[:child_count], p[:child_count])
+        node.put_uint32(doff[:reserved], 0)
       end
       cols_buf = ::FFI::MemoryPointer.new(FFI::SchemaColumn, n, true)
       data_ptrs = []
       plans.each_with_index do |p, i|
-        col = FFI::SchemaColumn.new(cols_buf + i * FFI::SchemaColumn.size)
+        col = cols_buf + i * FFI::SchemaColumn.size
         elem = ELEMENT_SIZE.fetch(p[:type], 16)
         data = ::FFI::MemoryPointer.new(elem, capacity, true)
         data_ptrs << data
-        col[:data] = data
-        col[:capacity] = capacity
-        col[:count] = 0
+        col.put_pointer(coff[:data], data)
+        col.put_uint32(coff[:capacity], capacity)
+        col.put_uint32(coff[:count], 0)
       end
 
       src = ::FFI::MemoryPointer.from_string(source) # NUL-safe copy for the C side
@@ -211,9 +219,12 @@ module Yeptris
     private_class_method :run
 
     def drain(cols_buf, i, plan, source)
-      col = FFI::SchemaColumn.new(cols_buf + i * FFI::SchemaColumn.size)
-      count = col[:count]
-      data = col[:data]
+      # Ractor boundary (#463): the column header reads go by the frozen
+      # offsets (the C pass just wrote them), never Struct#[].
+      coff = FFI::SCHEMA_COLUMN_OFFSET
+      col = cols_buf + i * FFI::SchemaColumn.size
+      count = col.get_uint32(coff[:count])
+      data = col.get_pointer(coff[:data])
       case plan[:kind]
       when KIND[:callback]
         Array.new(count) do |k|

@@ -247,6 +247,19 @@ module Yeptris
       layout :p, :pointer, :len, :size_t
     end
 
+    # Plan-str face, Ractor boundary (yeptris-ruby#463, the #456 law):
+    # the DOM leg's str columns are (p,len) views read PER ROW —
+    # JSON::Descriptor::PlanResult.read_dom and Plan::PlanColumns
+    # #read_str_column both walked them through Struct#[] on this
+    # class-level layout, so parallel Ractors sharing it tear the
+    # per-layout field cache (a torn :p query can receive :len's
+    # size_t StructField: read_bytes on an Integer). The offsets freeze
+    # once here (main Ractor; StructLayout#[] is a plain rb_hash_aref)
+    # and every row read goes get_pointer(p) + read_c_size_t(len).
+    PLAN_STR_OFFSET = PlanStr.members.to_h do |member|
+      [member, PlanStr.offset_of(member)]
+    end.freeze
+
     attach_function :yeptris_document_free, [:yeptris_document], :void
     attach_function :yeptris_document_count, [:yeptris_document], :size_t
     attach_function :yeptris_document_root, [:yeptris_document, :size_t], :yeptris_node
@@ -574,6 +587,24 @@ module Yeptris
         layout :data, :pointer, :capacity, :uint32, :count, :uint32
     end
 
+    # Schema-descriptor structs, Ractor boundary (yeptris-ruby#463, the
+    # #456 law): Schema.run WRITES every descriptor node and every
+    # column header, and Schema.drain reads count/data back — all
+    # through Struct#[]=/#[] on these two class-level layouts, so a
+    # Ractor materializing a descriptor writes ffi's unsynchronized
+    # per-layout field cache (ext/ffi_c/Struct.c struct_field: the
+    # fieldName store, then the field store; slots (symbol bits >> 8) &
+    # 0xff) while any other Ractor reads it. The offsets freeze once
+    # here (main Ractor) and the lane writes put_pointer/put_uint8/
+    # put_uint16/put_uint32, reads get_uint32/get_pointer — the C
+    # column data itself is per-call memory, nothing mutable is shared.
+    DESC_NODE_OFFSET = DescNode.members.to_h do |member|
+      [member, DescNode.offset_of(member)]
+    end.freeze
+    SCHEMA_COLUMN_OFFSET = SchemaColumn.members.to_h do |member|
+      [member, SchemaColumn.offset_of(member)]
+    end.freeze
+
     attach_function :yeptris_schema_load,
                     %i[pointer size_t int pointer uint32 uint32 pointer], :int
 
@@ -614,6 +645,18 @@ module Yeptris
              :path, [:char, 256],
              :detail, [:char, 128]
     end
+
+    # The diagnostic drain, Ractor boundary (yeptris-ruby#463, the #456
+    # law): Validation.drain_report reads every diagnostic's four uint32
+    # facts per report row — Struct#[] on this class-level layout, so a
+    # Ractor validating in parallel writes the per-layout field cache
+    # another Ractor's drain reads (the torn-StructField family). The
+    # offsets freeze once here (main Ractor) and the drain reads
+    # get_uint32 at them; the two texts ride get_string at their offsets
+    # (the NUL-bounded char arrays, ABI-frozen).
+    C_DIAGNOSTIC_OFFSET = CDiagnostic.members.to_h do |member|
+      [member, CDiagnostic.offset_of(member)]
+    end.freeze
 
     # The schema-family walk: parse + validate fused (tag consistency,
     # canonical-form key uniqueness; the JSON family's string-key +
@@ -697,6 +740,25 @@ module Yeptris
              :tag, :pointer, :tag_len, :size_t,
              :line, :uint32, :col, :uint32, :end_line, :uint32, :end_col, :uint32
     end
+
+    # The event face, Ractor boundary (yeptris-ruby#463, the #456 law):
+    # Events::Event#initialize reads all fifteen members of EVERY event
+    # a puller or iterparse hands out — the highest-call-count Struct#[]
+    # face in the gem, on this class-level layout. A Ractor streaming
+    # events in parallel with any other writes ffi's unsynchronized
+    # per-layout field cache (ext/ffi_c/Struct.c struct_field: the
+    # fieldName store, then the field store), and a torn slot hands the
+    # reader another field's StructField — a size_t where a pointer was
+    # asked (read_bytes on an Integer, the #456 signature) or a span
+    # length belonging to another field (out-of-arena byteslice). The
+    # offsets freeze once here (main Ractor; StructLayout#[] is a plain
+    # rb_hash_aref) and the face reads the raw event pointer:
+    # get_int/get_uint32 for the codes and marks, get_pointer for the
+    # three spans (a NULL span routes to the NULL singleton, as before)
+    # and read_c_size_t for their lengths.
+    C_EVENT_OFFSET = CEvent.members.to_h do |member|
+      [member, CEvent.offset_of(member)]
+    end.freeze
 
     typedef :pointer, :yeptris_pull
     typedef :pointer, :yeptris_iterparse
