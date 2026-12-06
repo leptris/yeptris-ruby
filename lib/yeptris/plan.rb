@@ -249,11 +249,17 @@ module Yeptris
         if @doc
           base = ::FFI::Pointer.new(::Yeptris::FFI.yeptris_plan_result_strs(@c_ptr, col))
           stride = ::Yeptris::FFI::PlanStr.size
+          # Ractor boundary (#463, the #456 law): the per-row (p,len)
+          # read goes by the frozen offsets — never Struct#[], whose
+          # per-layout field cache tears under parallel Ractors.
+          soff = ::Yeptris::FFI::PLAN_STR_OFFSET
           Array.new(n) do |i|
             next nil if nulls[i] == 1
 
-            v = ::Yeptris::FFI::PlanStr.new(base + i * stride)
-            v[:p].read_bytes(v[:len]).force_encoding(Encoding::UTF_8)
+            rec = base + i * stride
+            rec.get_pointer(soff[:p])
+               .read_bytes(::Yeptris::FFI.read_c_size_t(rec, soff[:len]))
+               .force_encoding(Encoding::UTF_8)
           end
         else
           decode = ::Yeptris::JSON.method(:decode_span)

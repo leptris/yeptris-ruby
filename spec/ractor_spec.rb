@@ -97,6 +97,210 @@ module Ractor460Faces
   end
 end
 
+# The face work the #463 Ractor children call (the Ractor460Faces
+# pattern: methods on a shareable module, plain values in and out).
+# Each capture runs its face's WHOLE read path — the fifteen CEvent
+# member reads, the Schema descriptor writes + column-header reads, the
+# PlanStr per-row (p,len) reads on both consumers, the diagnostic
+# drain, and the three stream-status readers.
+module Ractor463Faces
+  module_function
+
+  EVENTS_SRC = "--- &a !!int 42\n--- [x, {y: z}]\n--- w\n"
+
+  # One event's every member as plain values: kind, style, the three
+  # spans, the four marks, and the three flag bits.
+  def event_facts(ev)
+    [ev.kind, ev.style, ev.value, ev.anchor, ev.tag, ev.line, ev.col,
+     ev.end_line, ev.end_col, ev.flow, ev.explicit_marker, ev.implicit]
+  end
+
+  # The events face (lib/yeptris/events.rb): all three consumption
+  # models over one stream — the single-event cursor, the bulk batch
+  # (yeptris_pull_next_batch, the stride walk over the event array) and
+  # iterparse — plus the pull cursor's status reader.
+  def events_capture(src)
+    single = nil
+    puller = Yeptris::Events.pull(src)
+    begin
+      single = puller.map { |ev| event_facts(ev) }
+    ensure
+      puller.close
+    end
+
+    batched = []
+    status = nil
+    batcher = Yeptris::Events.pull(src)
+    begin
+      loop do
+        batch = batcher.next_batch(3)
+        break if batch.empty?
+
+        batched.concat(batch.map { |ev| event_facts(ev) })
+      end
+      status = batcher.status
+    ensure
+      batcher.close
+    end
+
+    slices = nil
+    iter = Yeptris::Events.iterparse(src)
+    begin
+      slices = iter.map { |slice| slice.map { |ev| event_facts(ev) } }
+    ensure
+      iter.close
+    end
+    [single, batched, status, slices]
+  end
+
+  # The schema-descriptor face (lib/yeptris/schema.rb): one descriptor
+  # covering a root sequence, its element mapping and five scalar types
+  # (str/int/float/bool/null) — every DescNode write and every
+  # SchemaColumn write/read the lane makes. The root-sequence shape is
+  # the one load_records zips into per-row hashes.
+  DESC = [
+    { wire_name: nil, kind: :sequence, child_index: 1, child_count: 1 }.freeze,
+    { wire_name: nil, kind: :mapping, child_index: 2, child_count: 5 }.freeze,
+    { wire_name: "id", kind: :scalar, type: :int }.freeze,
+    { wire_name: "name", kind: :scalar, type: :str }.freeze,
+    { wire_name: "score", kind: :scalar, type: :float }.freeze,
+    { wire_name: "on", kind: :scalar, type: :bool }.freeze,
+    { wire_name: "gap", kind: :scalar, type: :null }.freeze
+  ].freeze
+
+  SCHEMA_SRC = <<~YAML
+    - id: 1
+      name: alpha
+      score: 1.5
+      on: true
+      gap: ~
+    - id: 2
+      name: beta
+      score: 2.25
+      on: false
+      gap: ~
+  YAML
+
+  def schema_capture(src)
+    [Yeptris::Schema.load(src, schema: :compat_11, desc: DESC),
+     Yeptris::Schema.load_records(src, schema: :compat_11, desc: DESC)]
+  end
+
+  # The compiled plan crosses as its ADDRESS and is re-wrapped here
+  # WITHOUT an AutoPointer: ffi's AutoPointer defines a finalizer at
+  # construction, and MRI's process-wide finalizer table cannot take
+  # defines from non-main Ractors (the #460 law — "FL_FINALIZE flag is
+  # set, but finalizers are not found"). The main Ractor compiles, owns
+  # and frees the plan; the children only read through it (read-only
+  # sharing is the engine's concurrency contract).
+  BorrowedPlan = ::Struct.new(:addr) do
+    def c_ptr
+      ::FFI::Pointer.new(addr)
+    end
+
+    def column_count
+      ::Yeptris::FFI.yeptris_plan_column_count(c_ptr)
+    end
+  end
+
+  PLAN_SPEC = '{"kind":"seq","children":[{"name":"id","kind":"int"},' \
+              '{"name":"name","kind":"str"}]}'
+  PLAN_NAMES = %w[id name].freeze
+  PLAN_SRC = "- id: 1\n  name: one\n- id: 2\n  name: two\n"
+
+  # The PlanStr face on BOTH its consumers: Plan's DOM str column
+  # (Plan::PlanColumns#read_str_column) and the Descriptor's DOM leg
+  # (JSON::Descriptor::PlanResult.read_dom). Handles created inside the
+  # Ractor are freed there (no GC backstop off the main Ractor).
+  def plan_str_capture(src, plan_addr)
+    plan = BorrowedPlan.new(plan_addr)
+    doc = Yeptris::Document.parse(src, schema: :compat_11)
+    begin
+      result = Yeptris::Plan.walk_document(doc, plan)
+      begin
+        columns = [result.ints(0), result.strs(1), result.nulls(1), result.rows,
+                   result.column_kind(0), result.column_kind(1)]
+      ensure
+        result.free
+      end
+
+      st = ::FFI::MemoryPointer.new(:int)
+      raw = Yeptris::FFI.yeptris_document_plan_walk(doc.c_ptr, plan.c_ptr, st)
+      raise "plan walk failed (status=#{st.read_int})" if raw.null?
+
+      begin
+        rows = Yeptris::JSON::Descriptor::PlanResult.read_dom(raw, PLAN_NAMES)
+        dom = [rows.rows, rows.column("id"), rows.column("name"), rows.to_a]
+      ensure
+        Yeptris::FFI.yeptris_plan_result_free(raw)
+      end
+      [columns, dom]
+    ensure
+      doc.free
+    end
+  end
+
+  # The diagnostic drain (lib/yeptris/validation.rb): the JSON Schema
+  # one-shot (two diagnostics: a type fault and an additional property)
+  # and the schema-family walk, every CDiagnostic member included.
+  SCHEMA_BYTES = '{"type":"object","properties":{"id":{"type":"integer"},' \
+                 '"name":{"type":"string"}},"additionalProperties":false}'
+  BAD_INSTANCE = '{"id":"no","name":"one","extra":true}'
+
+  def diagnostic_facts(diags)
+    diags.map { |d| [d.code, d.keyword, d.path, d.detail, d.line, d.col, d.offset] }
+  end
+
+  def diagnostic_capture(bytes)
+    [diagnostic_facts(Yeptris::Validation.validate_schema(bytes, SCHEMA_BYTES)),
+     diagnostic_facts(Yeptris::Validation.validate_family("a: 1\na: 2\n"))]
+  end
+
+  # The stream-status readers: the pull cursor's and iterparse's status
+  # out-params and the tolerant stream iterator's per-document verdict
+  # (Yeptris::YAML.each_document). None of them is a struct — they read
+  # plain MemoryPointers — so this pin guards the face the issue named.
+  BAD_STREAM = "--- a\n--- [unclosed\n--- c\n"
+
+  def stream_status_capture(yaml)
+    pull_status = nil
+    puller = Yeptris::Events.pull(yaml)
+    begin
+      puller.next
+      pull_status = puller.status
+    ensure
+      puller.close
+    end
+
+    slices = []
+    iter_error = nil
+    iter_status = nil
+    iter = Yeptris::Events.iterparse(yaml)
+    begin
+      loop do
+        begin
+          slice = iter.next
+        rescue Yeptris::ParseError => e
+          iter_error = e.message
+          break
+        end
+        break if slice.nil?
+
+        slices << slice.length
+      end
+      iter_status = iter.status
+    ensure
+      iter.close
+    end
+
+    docs = []
+    Yeptris::YAML.each_document(yaml) do |doc, err|
+      docs << (err ? [:error, err.message] : [doc])
+    end
+    [pull_status, slices, iter_error, iter_status, docs]
+  end
+end
+
 RSpec.describe "Ractor" do
   before do
     skip "Ractor aborts the 3.0 VM (core dump); 3.1+ runs it stable" unless RACTOR_SUPPORTED
@@ -264,6 +468,166 @@ RSpec.describe "Ractor" do
       Ractor.new(payload, yaml_src) do |p, y|
         last = nil
         25.times { last = Ractor460Faces.dump_capture(p, y) }
+        last
+      end
+    end
+    results = rs.map { |r| take_bounded(r) }.compact
+    expect(results).to all(eq(expected))
+  end
+
+  # yeptris-ruby#463 — the residual Struct#[] faces, one pin each. The
+  # #456/#460 law (no Struct#[]/#[]= in a Ractor-reachable face; the
+  # offsets freeze once at require and every access goes by explicit
+  # offset) now covers Events' CEvent, Schema's DescNode/SchemaColumn,
+  # PlanStr on both its consumers, and the diagnostic drain. Each pin
+  # runs its face's whole read path in 4 parallel Ractors x 25 rounds =
+  # x100 and requires every answer to equal the main-Ractor one.
+
+  # The events face: Events::Event#initialize reads all FIFTEEN members
+  # of every event handed out — the gem's highest-call-count Struct#[]
+  # face before this fix (the suite's own 56 events made 840 cache
+  # writes on this one layout). The capture drives all three consumption
+  # models plus the pull cursor's status reader.
+  it "runs the events face inside parallel Ractors (the #463 CEvent pin, x100)" do
+    src = Ractor463Faces::EVENTS_SRC
+    expected = Ractor463Faces.events_capture(src)
+    expect(expected[0].length).to eq(17) # three documents, every framing event
+    expect(expected[0].first[0]).to eq(:stream_start)
+    expect(expected[0].last[0]).to eq(:stream_end)
+    # the anchored, tagged scalar: every member the face reads
+    expect(expected[0]).to include(
+      [:scalar, :plain, "42", "a", "tag:yaml.org,2002:int", 1, 5, 1, 16, false, false, true]
+    )
+    # the flow collection and the explicit document marker
+    expect(expected[0]).to include([:sequence_start, nil, nil, nil, nil, 2, 5, 2, 6, true, false, false])
+    expect(expected[0]).to include([:document_start, nil, nil, nil, nil, 1, 1, 1, 4, false, true, false])
+    expect(expected[1]).to eq(expected[0]) # the batch lane reads the same bytes
+    expect(expected[2]).to eq(status: 0, line: 0, col: 0)
+    expect(expected[3].map(&:length)).to eq([4, 9, 3, 1]) # one slice per document + the end
+
+    rs = 4.times.map do
+      Ractor.new(src) do |s|
+        last = nil
+        25.times { last = Ractor463Faces.events_capture(s) }
+        last
+      end
+    end
+    results = rs.map { |r| take_bounded(r) }.compact
+    expect(results).to all(eq(expected))
+  end
+
+  # The schema-descriptor face: Schema.run WRITES every descriptor node
+  # and column header and Schema.drain reads them back — []= is a cache
+  # write too, so this is the one face where a parallel Ractor could
+  # tear the layout for every reader of it.
+  it "runs the schema descriptor face inside parallel Ractors (the #463 DescNode/SchemaColumn pin, x100)" do
+    src = Ractor463Faces::SCHEMA_SRC
+    expected = Ractor463Faces.schema_capture(src)
+    cols = expected[0]
+    expect(cols[2]).to eq([1, 2])              # id INT
+    expect(cols[3]).to eq(%w[alpha beta])      # name STR
+    expect(cols[4]).to eq([1.5, 2.25])         # score FLOAT
+    expect(cols[5]).to eq([true, false])       # on BOOL
+    expect(cols[6]).to eq([nil, nil])          # gap NULL
+    expect(expected[1]).to eq(
+      [{ id: 1, name: "alpha", score: 1.5, on: true, gap: nil },
+       { id: 2, name: "beta", score: 2.25, on: false, gap: nil }]
+    )
+
+    rs = 4.times.map do
+      Ractor.new(src) do |s|
+        last = nil
+        25.times { last = Ractor463Faces.schema_capture(s) }
+        last
+      end
+    end
+    results = rs.map { |r| take_bounded(r) }.compact
+    expect(results).to all(eq(expected))
+  end
+
+  # The PlanStr face: the DOM leg's str columns are (p,len) views read
+  # PER ROW — 5021 of them in the suite — on the class-level PlanStr
+  # layout, from two consumers (Plan's str column and the Descriptor's
+  # read_dom). The compiled plan rides across as its address: the main
+  # Ractor owns it, so no ffi AutoPointer (and no GC finalizer) is
+  # created off the main Ractor (the #460 law).
+  it "runs the PlanStr face inside parallel Ractors (the #463 PlanStr pin, x100)" do
+    src = Ractor463Faces::PLAN_SRC
+    plan = Yeptris::Plan.compile(Ractor463Faces::PLAN_SPEC)
+    begin
+      addr = plan.c_ptr.address
+      expected = Ractor463Faces.plan_str_capture(src, addr)
+      expect(expected[0][0]).to eq([1, 2])          # Plan: the int lane
+      expect(expected[0][1]).to eq(%w[one two])     # Plan: the PlanStr lane
+      expect(expected[1][1]).to eq([1, 2])          # Descriptor: the int lane
+      expect(expected[1][2]).to eq(%w[one two])     # Descriptor: the PlanStr lane
+      expect(expected[1][3]).to eq([{ "id" => 1, "name" => "one" },
+                                    { "id" => 2, "name" => "two" }])
+
+      rs = 4.times.map do
+        Ractor.new(src, addr) do |s, a|
+          last = nil
+          25.times { last = Ractor463Faces.plan_str_capture(s, a) }
+          last
+        end
+      end
+      results = rs.map { |r| take_bounded(r) }.compact
+      expect(results).to all(eq(expected))
+    ensure
+      plan.free
+    end
+  end
+
+  # The diagnostic drain: the fourth residual Struct#[] face the census
+  # found (validation.rb read code/line/col/offset through CDiagnostic
+  # and its two texts through a runtime offset_of). Two entry points —
+  # the JSON Schema one-shot (two diagnostics in one report) and the
+  # schema-family walk (duplicate keys).
+  it "runs the validation drain inside parallel Ractors (the #463 CDiagnostic pin, x100)" do
+    bytes = Ractor463Faces::BAD_INSTANCE
+    expected = Ractor463Faces.diagnostic_capture(bytes)
+    expect(expected[0].length).to eq(2) # a type fault + an additional property
+    expect(expected[0].map(&:first)).to eq([Yeptris::FFI::DIAG_TYPE,
+                                            Yeptris::FFI::DIAG_ADDITIONAL_PROPERTY])
+    expect(expected[0].first[6]).to eq(7) # offset
+    expect(expected[0].last[2]).to eq("")  # path
+    expect(expected[1].length).to eq(1) # the family walk: the duplicate key
+    expect(expected[1].first[0]).to eq(Yeptris::FFI::DIAG_DUPLICATE_KEY)
+    expect(expected[1].first[1]).to eq("duplicate-key")
+
+    rs = 4.times.map do
+      Ractor.new(bytes) do |b|
+        last = nil
+        25.times { last = Ractor463Faces.diagnostic_capture(b) }
+        last
+      end
+    end
+    results = rs.map { |r| take_bounded(r) }.compact
+    expect(results).to all(eq(expected))
+  end
+
+  # The stream-status face the issue named. There is no status STRUCT in
+  # the gem: the pull cursor's, iterparse's and the tolerant stream
+  # iterator's verdicts all cross through plain MemoryPointer out-params
+  # (read_uint32 — no layout, no field cache). The pin holds that true
+  # under parallel Ractors: a broken middle document must report the
+  # SAME positions from all three readers, and the valid documents
+  # before and after it must still load.
+  it "reads the stream-status faces inside parallel Ractors (the #463 stream-status pin, x100)" do
+    yaml = Ractor463Faces::BAD_STREAM
+    expected = Ractor463Faces.stream_status_capture(yaml)
+    expect(expected[0]).to eq(status: 1, line: 3, col: 1)       # pull cursor status
+    expect(expected[1]).to eq([4, 2])                           # iterparse slices before the fault
+    expect(expected[2]).to include("status 1 at line 2, column 1") # iterparse's raise
+    expect(expected[3]).to eq(status: 1, line: 2, col: 1)       # iterparse status
+    expect(expected[4]).to eq([["a"],
+                               [:error, "stream document 1: parse error at line 2, column 1"],
+                               ["c"]]) # each_document keeps both valid documents
+
+    rs = 4.times.map do
+      Ractor.new(yaml) do |y|
+        last = nil
+        25.times { last = Ractor463Faces.stream_status_capture(y) }
         last
       end
     end

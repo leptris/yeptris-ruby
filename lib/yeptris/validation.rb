@@ -294,18 +294,23 @@ module Yeptris
       # while the report is still alive. The texts re-tag UTF-8 (the
       # binding's string discipline — #135: engine materializations
       # ride UTF-8, not the raw BINARY read).
+      #
+      # Ractor boundary (#463, the #456 law): every member is read by
+      # the FROZEN FFI::C_DIAGNOSTIC_OFFSET offsets — never Struct#[]
+      # (nor a runtime offset_of), so a Ractor validating in parallel
+      # writes no per-layout field cache.
       def drain_report(report)
         return [] if report.null?
 
+        off = FFI::C_DIAGNOSTIC_OFFSET
         FFI.yeptris_validate_report_count(report).times.map do |i|
-          d = FFI::CDiagnostic.new(FFI.yeptris_validate_report_at(report, i))
+          d = FFI.yeptris_validate_report_at(report, i)
           Diagnostic.new(
-            code: d[:code],
-            path: d.pointer.get_string(FFI::CDiagnostic.offset_of(:path))
-                     .force_encoding(::Encoding::UTF_8),
-            detail: d.pointer.get_string(FFI::CDiagnostic.offset_of(:detail))
-                      .force_encoding(::Encoding::UTF_8),
-            line: d[:line], col: d[:col], offset: d[:offset]
+            code: d.get_uint32(off[:code]),
+            path: d.get_string(off[:path]).force_encoding(::Encoding::UTF_8),
+            detail: d.get_string(off[:detail]).force_encoding(::Encoding::UTF_8),
+            line: d.get_uint32(off[:line]), col: d.get_uint32(off[:col]),
+            offset: d.get_uint32(off[:offset])
           )
         end
       end

@@ -47,22 +47,34 @@ module Yeptris
       # Collection/document/scalar facts (events.h's flag bits).
       attr_reader :flow, :explicit_marker, :implicit
 
-      # @api private — minted by the puller/iterparse from the C
-      # struct; the string fields copy here (the arena borrow ends at
-      # this call).
-      def initialize(c_ev)
-        @kind = EVENT_TYPES.fetch(c_ev[:type], c_ev[:type])
-        @style = STYLES[c_ev[:style]]
-        @value = copy_span(c_ev[:value], c_ev[:value_len])
-        @anchor = copy_span(c_ev[:anchor], c_ev[:anchor_len])
-        @tag = copy_span(c_ev[:tag], c_ev[:tag_len])
-        @line = c_ev[:line]
-        @col = c_ev[:col]
-        @end_line = c_ev[:end_line]
-        @end_col = c_ev[:end_col]
-        @flow = c_ev[:flow] != 0
-        @explicit_marker = c_ev[:explicit_marker] != 0
-        @implicit = c_ev[:implicit] != 0
+      # @api private — minted by the puller/iterparse from the C event
+      # at +ev_ptr+ (the raw address the engine handed back); the string
+      # fields copy here (the arena borrow ends at this call).
+      #
+      # Ractor boundary (#463, the #456 law): every member is read by
+      # the FROZEN FFI::C_EVENT_OFFSET offsets — never Struct#[], whose
+      # per-layout field cache tears under parallel Ractors (a torn slot
+      # hands this read another field's StructField). get_pointer wraps
+      # a fresh FFI::Pointer per span, so no bare Integer can reach
+      # #copy_span's read_bytes.
+      def initialize(ev_ptr)
+        off = ::Yeptris::FFI::C_EVENT_OFFSET
+        type = ev_ptr.get_int(off[:type])
+        @kind = EVENT_TYPES.fetch(type, type)
+        @style = STYLES[ev_ptr.get_int(off[:style])]
+        @value = copy_span(ev_ptr.get_pointer(off[:value]),
+                           ::Yeptris::FFI.read_c_size_t(ev_ptr, off[:value_len]))
+        @anchor = copy_span(ev_ptr.get_pointer(off[:anchor]),
+                            ::Yeptris::FFI.read_c_size_t(ev_ptr, off[:anchor_len]))
+        @tag = copy_span(ev_ptr.get_pointer(off[:tag]),
+                         ::Yeptris::FFI.read_c_size_t(ev_ptr, off[:tag_len]))
+        @line = ev_ptr.get_uint32(off[:line])
+        @col = ev_ptr.get_uint32(off[:col])
+        @end_line = ev_ptr.get_uint32(off[:end_line])
+        @end_col = ev_ptr.get_uint32(off[:end_col])
+        @flow = ev_ptr.get_int(off[:flow]) != 0
+        @explicit_marker = ev_ptr.get_int(off[:explicit_marker]) != 0
+        @implicit = ev_ptr.get_int(off[:implicit]) != 0
       end
 
       # Collection events: flow style (`[a, b]` / `{a: b}`).
@@ -143,7 +155,7 @@ module Yeptris
         raw = ::Yeptris::FFI.yeptris_pull_next(p)
         return nil if raw.null?
 
-        Event.new(::Yeptris::FFI::CEvent.new(raw))
+        Event.new(raw)
       end
 
       # Up to +max+ events per call (yeptris_pull_next_batch): one
@@ -154,9 +166,8 @@ module Yeptris
 
         buf = ::FFI::MemoryPointer.new(::Yeptris::FFI::CEvent, max)
         n = ::Yeptris::FFI.yeptris_pull_next_batch(p, buf, max)
-        Array.new(n) do |i|
-          Event.new(::Yeptris::FFI::CEvent.new(buf + i * ::Yeptris::FFI::CEvent.size))
-        end
+        stride = ::Yeptris::FFI::CEvent.size
+        Array.new(n) { |i| Event.new(buf + i * stride) }
       end
 
       # The last call's verdict with its 1-based error position:
@@ -223,7 +234,7 @@ module Yeptris
 
         n = ::Yeptris::FFI.read_c_size_t(count)
         stride = ::Yeptris::FFI::CEvent.size
-        Array.new(n) { |i| Event.new(::Yeptris::FFI::CEvent.new(raw + i * stride)) }
+        Array.new(n) { |i| Event.new(raw + i * stride) }
       end
 
       # Yields each slice (Enumerable over slices — the raw engine
