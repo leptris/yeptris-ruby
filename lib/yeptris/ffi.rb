@@ -298,22 +298,22 @@ module Yeptris
     # object, written UNSYNCHRONIZED on every lookup (ext/ffi_c/Struct.c
     # struct_field: fieldName store, then field store). Slots are indexed
     # by (symbol bits >> 8) & 0xff, so a layout's field names collide per
-    # process (birthday over 256 rows; the colliding pair varies per
-    # boot), and parallel Ractors sharing the class-level layout tear a
-    # colliding slot: a reader that matches the torn fieldName receives
-    # the OTHER field's StructField — on ValueColumns a :pointer query can
-    # receive :count's size_t field, the read_bytes-on-Integer
-    # NoMethodError of #456 (seen once: run 47607340219, job Spec on
-    # macos-15-intel). The law: NO Struct#[]/#[]= in Ractor-reachable
-    # faces. These offsets freeze once here (main Ractor, plain
-    # rb_hash_aref lookups — StructLayout#[] never touches the cache),
-    # and ValueML.load_all_columns reads every field by explicit offset:
-    # get_pointer(offset) wraps the raw address in a fresh FFI::Pointer
-    # on EVERY read (a NULL column routes to the NULL singleton, as
-    # before), so nothing mutable is shared and no bare Integer can
-    # reach read_bytes. Same shape per read as Struct#[] (which also
-    # allocates its Pointer per read); the bulk one-call-per-column
-    # reads the benchmarks price are untouched.
+    # process (birthday over 256 rows; which pair collides depends on the
+    # process's symbol-interning order), and parallel Ractors sharing the
+    # class-level layout tear a colliding slot: a reader that matches the
+    # torn fieldName receives the OTHER field's StructField — on
+    # ValueColumns a :pointer query can receive :count's size_t field,
+    # the read_bytes-on-Integer NoMethodError of #456 (seen once: run
+    # 47607340219, job Spec on macos-15-intel). The law: NO
+    # Struct#[]/#[]= in Ractor-reachable faces. These offsets freeze once
+    # here (main Ractor, plain rb_hash_aref lookups — StructLayout#[]
+    # never touches the cache), and ValueML.load_all_columns reads every
+    # field by explicit offset: get_pointer(offset) wraps the raw address
+    # in a fresh FFI::Pointer on EVERY read (a NULL column routes to the
+    # NULL singleton, as before), so nothing mutable is shared and no
+    # bare Integer can reach read_bytes. Same shape per read as
+    # Struct#[] (which also allocates its Pointer per read); the bulk
+    # one-call-per-column reads the benchmarks price are untouched.
     VALUE_COLUMNS_OFFSET = ValueColumns.members.to_h do |member|
       [member, ValueColumns.offset_of(member)]
     end.freeze
