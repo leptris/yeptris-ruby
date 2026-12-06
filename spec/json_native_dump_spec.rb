@@ -29,6 +29,12 @@ RSpec.describe "Yeptris::JSON.dump (the native face, yeptris-ruby#445)",
   CORPUS = [
     nil, true, false, 0, -1, 2**40, -(2**70), 3.5, -0.0, 1e-7, 1e16, 1e23, 0.1 + 0.2, 5e-324,
     "", "plain", "esc\"\\\n\t\x00\x1f\x7f/", "é日本語🎉", "\xFF\xFE".b, (0..0x1F).map(&:chr).join,
+    # yeptris-ruby#455: a string in another text encoding is transcoded
+    # on every route (the native walk consults the encoding index; the
+    # FFI routes' dump_text answers the same rule) — the marshal route
+    # hands the named-encoding entries to the per-node walk
+    "a".encode("UTF-16LE"), "héllo".encode("UTF-16BE"), "日本".encode("Shift_JIS"),
+    "é".encode("ISO-8859-1"), "plain".encode("Windows-1252"), "abc".encode("US-ASCII"),
     [], {}, [[]], [{ "a" => [] }], [[[[[[{ "x" => [[1]] }]]]]]],
     { "a" => 1, "b" => [true, nil, "x"], "c" => { "d" => [] }, "q" => "42" },
     { :sym => :"quoted sym", "s" => [:x, :y] },
@@ -159,6 +165,41 @@ RSpec.describe "Yeptris::JSON.dump (the native face, yeptris-ruby#445)",
           end
         end
       end
+    end
+  end
+
+  # yeptris-ruby#455: the walk wrote RSTRING_PTR without consulting the
+  # encoding — a UTF-16 string came out as its bytes ("a\u0000" for 61 00),
+  # a Latin-1 one as invalid UTF-8 labelled UTF-8. The walk now honors the
+  # DECLARED encoding: the trusted three (UTF-8, US-ASCII, ASCII-8BIT) pass
+  # their bytes through unvalidated, any other encoding is ASCII-only or
+  # transcoded to UTF-8, and a transcode failure is the documented
+  # DumpError. The corpus above pins byte parity with the FFI routes; the
+  # cross-route pins live in spec/json_dump_encodings_spec.rb.
+  context "a string in another encoding (yeptris-ruby#455)" do
+    it "transcodes UTF-16LE to the UTF-8 text (the issue's repro)" do
+      expect(::Yeptris::JSON.dump({ message: "a".encode("UTF-16LE") })).to eq('{"message":"a"}')
+      expect(::Yeptris::JSON.dump({ "message" => "héllo".encode("UTF-16LE") })).to eq('{"message":"héllo"}')
+      expect(::Yeptris::JSON.dump({ "message" => "日本".encode("Shift_JIS") })).to eq('{"message":"日本"}')
+    end
+
+    it "writes a UTF-8 string's bytes untouched (the hot path pays one encoding compare)" do
+      expect(::Yeptris::JSON.dump("é日本語🎉 \x7F")).to eq(JSON.generate("é日本語🎉 \x7F"))
+      expect(::Yeptris::JSON.dump({ "a" => (1..1000).map { |i| "row #{i} é" } }))
+        .to eq(JSON.generate("a" => (1..1000).map { |i| "row #{i} é" }))
+    end
+
+    it "keeps the binary pass-through (the corpus's contract)" do
+      binary = "\xFF\xFE".b
+      expect(::Yeptris::JSON.dump(binary)).to eq(dump_via_ffi_routes(binary))
+      expect(::Yeptris::JSON.dump(binary).b).to eq("\"#{binary}\"".b)
+    end
+
+    it "answers DumpError for a string that cannot be transcoded" do
+      expect { ::Yeptris::JSON.dump({ "k" => (+"\x81").force_encoding("Shift_JIS") }) }
+        .to raise_error(::Yeptris::JSON::DumpError, /cannot dump a String in Shift_JIS/)
+      expect { ::Yeptris::JSON.dump({ "k" => (+"abc").force_encoding("UTF-7") }) }
+        .to raise_error(::Yeptris::JSON::DumpError, /cannot dump a String in UTF-7/)
     end
   end
 end

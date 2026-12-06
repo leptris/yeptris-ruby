@@ -377,6 +377,33 @@ module Yeptris
     # and null stay plain), Symbols become their name.
     class DumpError < Error; end
 
+    # yeptris-ruby#455 — the output is UTF-8, and a string's DECLARED
+    # encoding is honored on every route (the native walk's rule in C,
+    # dump_text here):
+    # - UTF-8, US-ASCII and ASCII-8BIT are trusted: their bytes are
+    #   written as they are, unvalidated (the hot path pays one
+    #   encoding compare; binary bytes pass through, the contract the
+    #   parity corpus pins).
+    # - Any other encoding is text: ASCII-only bytes already are the
+    #   text, the rest is transcoded to UTF-8.
+    # - A transcode failure (a string broken in its own encoding, a
+    #   dummy encoding, an unconvertible byte) is a DumpError naming
+    #   the encoding — never a silent byte-wise write, which is what
+    #   every route answered before (a UTF-16 string came out as its
+    #   bytes). JSON.generate raises GeneratorError for the same
+    #   inputs; the pass-through of the trusted three is the gem's
+    #   documented divergence from it.
+    TRUSTED_DUMP_ENCODINGS = [Encoding::UTF_8, Encoding::US_ASCII, Encoding::BINARY].freeze
+
+    def dump_text(text)
+      enc = text.encoding
+      return text if TRUSTED_DUMP_ENCODINGS.include?(enc) || text.ascii_only?
+      text.encode(Encoding::UTF_8)
+    rescue EncodingError => e
+      raise DumpError, "cannot dump a String in #{enc.name}: #{e.message} " \
+                       "(JSON.dump writes UTF-8; encode the string to UTF-8 first)"
+    end
+
     # yeptris-ruby#445: the native dump face — ONE C walk of the host
     # tree writes JSON.generate's compact shape straight into a byte
     # buffer (the load materializer's mirror; floats ride the engine's
@@ -421,8 +448,12 @@ module Yeptris
         else
           doc.serialize_json
         end
-      # JSON.generate emits no trailing newline (the document writer does)
-      out.end_with?("\n") ? out[0, out.bytesize - 1] : out
+      # JSON.generate emits no trailing newline (the document writer does).
+      # byteslice: `out[0, bytesize - 1]` counts CHARACTERS, so a document
+      # with non-ASCII text kept its newline on this route while the
+      # native route stripped it (byte parity broke on exactly the
+      # strings yeptris-ruby#455 routes here)
+      out.end_with?("\n") ? out.byteslice(0, out.bytesize - 1) : out
     ensure
       doc&.free
     end
@@ -433,10 +464,28 @@ module Yeptris
     # UNSUPPORTED — objects, structs, wide bignums) and the caller
     # falls back to the per-node walk. Marshal-undumpable hosts raise
     # TypeError, which the caller's own contract surfaces anyway.
+    #
+    # yeptris-ruby#455: the marshal reader DISCARDS Marshal's encoding
+    # wrapper and writes the string bytes, so a string in another text
+    # encoding cannot ride this route — the tree goes to the per-node
+    # walk (nil), whose dump_text transcodes. The detector is the
+    # wrapper's own key: Marshal writes a string in a NAMED encoding as
+    # `I` + the string + { `:encoding` => "NAME" } (marshal.c
+    # encoding_name), and the `:encoding` symbol is written IN FULL the
+    # first time it appears in a stream — a symlink can only reference
+    # a symbol already written, and the table is per dump. So the
+    # symbol's record in the bytes means some string or symbol rides a
+    # named encoding; the trusted three (ASCII-8BIT, US-ASCII, UTF-8)
+    # never carry it and never need it. A tree whose bytes merely
+    # CONTAIN the record (a user's `:encoding` key) takes the slower
+    # route and dumps identically.
+    MARSHAL_ENCODING_WRAPPER = ":\x0Dencoding".b.freeze # TYPE_SYMBOL, length 8, "encoding"
+
     def marshal_json_dump(obj)
       return nil unless defined?(::Yeptris::FFI::MARSHAL_JSON) &&
                         ::Yeptris::FFI::MARSHAL_JSON
       m = Marshal.dump(obj)
+      return nil if m.include?(MARSHAL_ENCODING_WRAPPER)
       out_p = ::FFI::MemoryPointer.new(:pointer)
       olen_p = ::FFI::MemoryPointer.new(:size_t)
       st = ::Yeptris::FFI.yeptris_json_from_marshal(
@@ -495,6 +544,7 @@ module Yeptris
     end
 
     def scalar_json(text, prefix, parts, blob, off)
+      text = dump_text(text) # yeptris-ruby#455: the blob is byte-packed; the text must be UTF-8
       parts << (prefix + [off[0], text.bytesize].pack("VV"))
       blob << text
       off[0] += text.bytesize
