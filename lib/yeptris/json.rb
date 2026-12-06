@@ -179,10 +179,17 @@ module Yeptris
     end
 
     def walk_tape(src, tape, strict_dup)
-      n = tape[:count]
-      kinds = tape[:kinds].read_bytes(n).unpack("C*")
-      offs = tape[:offs].read_bytes(n * 4).unpack("V*")
-      lens = tape[:lens].read_bytes(n * 4).unpack("V*")
+      # Ractor boundary (#460): frozen-offset reads only — never
+      # Struct#[], whose per-layout field cache tears under parallel
+      # Ractors (see FFI::JSON_TAPE_OFFSET). get_pointer wraps a fresh
+      # FFI::Pointer per read; the count/int_min memory-op shapes are
+      # the ones Struct#[] dispatched to.
+      mem = tape.to_ptr
+      off = ::Yeptris::FFI::JSON_TAPE_OFFSET
+      n = ::Yeptris::FFI.read_c_size_t(mem, off[:count])
+      kinds = mem.get_pointer(off[:kinds]).read_bytes(n).unpack("C*")
+      offs = mem.get_pointer(off[:offs]).read_bytes(n * 4).unpack("V*")
+      lens = mem.get_pointer(off[:lens]).read_bytes(n * 4).unpack("V*")
       # v2: parse records number spans only — ONE bulk convert call
       # materializes them (per-number FFI calls would sink the ladder)
       ivp = ::FFI::MemoryPointer.new(:int64, n, true)
@@ -193,7 +200,7 @@ module Yeptris
       # any integer text beyond int64: every INT rebuilds from its span
       # (exact Bignum; JSON.parse parity) — int_min is set by the
       # convert call above
-      exact_ints = !tape[:int_min].zero?
+      exact_ints = !mem.get_int64(off[:int_min]).zero?
       utf8 = src.encoding == Encoding::UTF_8
 
       docs = [nil] # record 0 (DOC) pre-consumed — the root's slot
@@ -297,15 +304,23 @@ module Yeptris
     # is the strict-JSON one (no ':sym' scan, no y/n quirk, no
     # dot-required floats). Anchors/aliases/timestamps cannot occur
     # in strict JSON — reaching them is an internal error.
+    #
+    # Ractor boundary (#460): ValueColumns reads go by the FROZEN
+    # layout offsets (FFI::VALUE_COLUMNS_OFFSET), never Struct#[] —
+    # this is the same lane #456 fixed in ValueML.load_all_columns;
+    # its JSON twin carried the identical racy calls.
     def walk_strict(cols, strict_dup = STRICT_DUPLICATE_KEYS)
-      n = cols[:count]
-      kinds = cols[:kinds].read_bytes(n).unpack("C*")
-      ikeys = cols[:is_keys].read_bytes(n).unpack("C*")
-      bools = cols[:bools].read_bytes(n).unpack("C*")
-      offs = cols[:offs].read_bytes(n * 4).unpack("V*")
-      lens = cols[:lens].read_bytes(n * 4).unpack("V*")
-      pays = cols[:payloads].read_bytes(n * 8).unpack("q<*")
-      arena = cols[:arena_len].zero? ? +"" : cols[:arena].read_bytes(cols[:arena_len])
+      mem = cols.to_ptr
+      col_off = ::Yeptris::FFI::VALUE_COLUMNS_OFFSET
+      n = ::Yeptris::FFI.read_c_size_t(mem, col_off[:count])
+      kinds = mem.get_pointer(col_off[:kinds]).read_bytes(n).unpack("C*")
+      ikeys = mem.get_pointer(col_off[:is_keys]).read_bytes(n).unpack("C*")
+      bools = mem.get_pointer(col_off[:bools]).read_bytes(n).unpack("C*")
+      offs = mem.get_pointer(col_off[:offs]).read_bytes(n * 4).unpack("V*")
+      lens = mem.get_pointer(col_off[:lens]).read_bytes(n * 4).unpack("V*")
+      pays = mem.get_pointer(col_off[:payloads]).read_bytes(n * 8).unpack("q<*")
+      arena_len = ::Yeptris::FFI.read_c_size_t(mem, col_off[:arena_len])
+      arena = arena_len.zero? ? +"" : mem.get_pointer(col_off[:arena]).read_bytes(arena_len)
       arena.force_encoding(Encoding::UTF_8)
 
       docs = []

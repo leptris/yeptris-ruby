@@ -71,6 +71,17 @@ module Yeptris
         @tape = tape
         @c_ptr = tape
         @freed = freed
+        # Ractor boundary (#460): the tape struct's field reads go by
+        # the FROZEN layout offsets (FFI::JSON_TAPE_OFFSET), never
+        # Struct#[] — ffi's per-layout field cache is written
+        # unsynchronized by every Ractor sharing the class-level
+        # layout; a boot whose tape-field symbols collide hands a
+        # :pointer query another field's StructField (read_bytes on an
+        # Integer, force_encoding on nil, wrong-column bytes). The
+        # memory pointer and the frozen hash are immutable; nothing
+        # mutable crosses a Ractor boundary.
+        @mem = tape.to_ptr
+        @off = ::Yeptris::FFI::JSON_TAPE_OFFSET
         ObjectSpace.define_finalizer(self, self.class.finalize(tape.to_ptr, freed))
       end
 
@@ -87,15 +98,15 @@ module Yeptris
       # record leads).
       def count
         ensure_alive!
-        @tape[:count]
+        ::Yeptris::FFI.read_c_size_t(@mem, @off[:count])
       end
       alias size count
 
       # Every record's kind, as symbols (tape.h's record kinds).
       def kinds
         ensure_alive!
-        @kinds ||= @tape[:kinds].read_bytes(@tape[:count]).unpack("C*")
-                                .map { |k| RECORD_KINDS.fetch(k, k) }
+        @kinds ||= @mem.get_pointer(@off[:kinds]).read_bytes(count).unpack("C*")
+                                 .map { |k| RECORD_KINDS.fetch(k, k) }
       end
 
       # The record's source span as [offset, length] into the parsed
@@ -197,6 +208,10 @@ module Yeptris
         def initialize(tape)
           @tape = tape
           @c = tape.c_ptr
+          # Ractor boundary (#460): frozen-offset reads only — see
+          # Tape#initialize; @count comes from the same contract.
+          @mem = @c.to_ptr
+          @off = ::Yeptris::FFI::JSON_TAPE_OFFSET
           @source = tape.source
           @count = tape.count
         end
@@ -212,19 +227,19 @@ module Yeptris
         # zero-copy: a BINARY String of +count+ bytes.
         def kinds_bytes
           ensure_alive!
-          @kinds_bytes ||= @c[:kinds].read_bytes(@count)
+          @kinds_bytes ||= @mem.get_pointer(@off[:kinds]).read_bytes(@count)
         end
 
         # The offsets column's bytes — ONE bulk read: +count+ little-endian u32.
         def offs_bytes
           ensure_alive!
-          @offs_bytes ||= @c[:offs].read_bytes(@count * 4)
+          @offs_bytes ||= @mem.get_pointer(@off[:offs]).read_bytes(@count * 4)
         end
 
         # The lengths column's bytes — ONE bulk read: +count+ little-endian u32.
         def lens_bytes
           ensure_alive!
-          @lens_bytes ||= @c[:lens].read_bytes(@count * 4)
+          @lens_bytes ||= @mem.get_pointer(@off[:lens]).read_bytes(@count * 4)
         end
 
         # The kinds column as the record kind codes (Integer; 0 = :doc
@@ -248,7 +263,7 @@ module Yeptris
         def ints
           @ints ||= begin
             ensure_alive!
-            if NATIVE
+            if native_fast_path?
               ::Yeptris::Native.tape_ints(@c.to_ptr.address)
             else
               ruby_numbers
@@ -261,7 +276,7 @@ module Yeptris
         def floats
           @floats ||= begin
             ensure_alive!
-            if NATIVE
+            if native_fast_path?
               ::Yeptris::Native.tape_floats(@c.to_ptr.address)
             else
               ruby_numbers
@@ -276,7 +291,7 @@ module Yeptris
         def strs
           @strs ||= begin
             ensure_alive!
-            if NATIVE
+            if native_fast_path?
               ::Yeptris::Native.tape_strings(@c.to_ptr.address)
             else
               decode = ::Yeptris::JSON.method(:decode_span)
@@ -291,6 +306,16 @@ module Yeptris
         end
 
         private
+
+        # The native materializer is a C extension that has NOT
+        # declared itself Ractor-safe (rb_ext_ractor_safe; its mode
+        # globals are process-wide), so calling it from a non-main
+        # Ractor raises Ractor::UnsafeError. Inside a Ractor the
+        # pure-FFI reads serve instead — the same frozen-offset
+        # contract, same results, just slower.
+        def native_fast_path?
+          NATIVE && (!defined?(::Ractor) || ::Ractor.current.equal?(::Ractor.main))
+        end
 
         def ensure_alive!
           return unless @tape.freed?
@@ -307,7 +332,7 @@ module Yeptris
           ::Yeptris::FFI.yeptris_tape_convert(@c, 0, n, ivp, dvp)
           iv = ivp.read_bytes(n * 8).unpack("q<*")
           fv = dvp.read_bytes(n * 8).unpack("E*")
-          exact = !@c[:int_min].zero?
+          exact = !@mem.get_int64(@off[:int_min]).zero?
           ints = []
           floats = []
           kinds.each_with_index do |k, i|
@@ -333,11 +358,11 @@ module Yeptris
       end
 
       def offs
-        @offs ||= @tape[:offs].read_bytes(@tape[:count] * 4).unpack("V*")
+        @offs ||= @mem.get_pointer(@off[:offs]).read_bytes(count * 4).unpack("V*")
       end
 
       def lens
-        @lens ||= @tape[:lens].read_bytes(@tape[:count] * 4).unpack("V*")
+        @lens ||= @mem.get_pointer(@off[:lens]).read_bytes(count * 4).unpack("V*")
       end
 
       # One bulk convert pass over the number spans (the engine's
@@ -362,7 +387,7 @@ module Yeptris
         # any integer text beyond int64: exact Bignum rebuilds from
         # the spans (the JSON.load parity contract, int_min is the
         # engine's materialize-time discovery)
-        @exact_ints = @tape[:int_min] != 0
+        @exact_ints = @mem.get_int64(@off[:int_min]) != 0
       end
 
       def number(i)

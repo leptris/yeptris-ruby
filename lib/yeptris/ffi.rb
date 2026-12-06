@@ -124,6 +124,23 @@ module Yeptris
              :explicit_doc_start, :int
     end
 
+    # Option structs, Ractor boundary (yeptris-ruby#460, the #456 law):
+    # ffi's Struct#[]/#[]= ride a per-layout field cache written
+    # UNSYNCHRONIZED (ext/ffi_c/Struct.c struct_field: fieldName store,
+    # then field store; slots (symbol bits >> 8) & 0xff). Parallel
+    # Ractors that build ParseOptions/EmitOptions share the class-level
+    # layouts, so every field access here is a cache write. These
+    # offsets freeze once at require (main Ractor; StructLayout#[]
+    # is a plain hash lookup and never writes the cache) and the
+    # builders write through them with put_int32/put_uint32 — the
+    # load/serialize lanes never touch the cache.
+    PARSE_OPTIONS_OFFSET = ParseOptions.members.to_h do |member|
+      [member, ParseOptions.offset_of(member)]
+    end.freeze
+    EMIT_OPTIONS_OFFSET = EmitOptions.members.to_h do |member|
+      [member, EmitOptions.offset_of(member)]
+    end.freeze
+
     attach_function :yeptris_version, [], :string
 
     attach_function :yeptris_last_error, [:pointer, :pointer], :string
@@ -174,6 +191,25 @@ module Yeptris
              :_srclen, :size_t, :_block, :pointer,
              :_long_key_known, :uchar, :_long_key, :uchar
     end
+
+    # Tape face, Ractor boundary (yeptris-ruby#460): the same law as
+    # VALUE_COLUMNS_OFFSET below. JSON::Tape and JSON::Tape::Columns
+    # read this struct from whatever Ractor parses (the tape handle is
+    # per-Ractor; the class-level layout is shared), and JSON's
+    # tape_engine walk reads it too. ffi's per-layout field cache tears
+    # under parallel Ractors — a boot where two used field names share
+    # a slot (observed: kinds/offs/lens/int_min together on a ruby
+    # 3.3.12 process image) hands a :pointer query another field's
+    # StructField, and the face reads a non-Pointer: the #456 family's
+    # read_bytes-on-Integer, byteslice-nil / force_encoding-nil and
+    # wrong-column family. These offsets freeze once here (main
+    # Ractor) and every read goes by explicit offset; get_pointer
+    # wraps a fresh FFI::Pointer per read, and the size_t count/int64
+    # int_min come from the same memory-op shapes the struct cache
+    # dispatched to.
+    JSON_TAPE_OFFSET = JsonTape.members.to_h do |member|
+      [member, JsonTape.offset_of(member)]
+    end.freeze
 
     attach_function :yeptris_parse_json_tape, %i[pointer size_t pointer], :int
     attach_function :yeptris_parse_json_tape_lenient, %i[pointer size_t pointer], :int
@@ -364,10 +400,20 @@ module Yeptris
     BUILD_TAG = 5
 
     # the ABI-pinned shape; the bulk builder packs these bytes
-    # directly (12 per entry)
+    # directly (12 per entry). Ractor boundary (yeptris-ruby#460): the
+    # dump lane never constructs or dereferences this struct — it
+    # packs 12-byte entries into ONE String and hands that to
+    # yeptris_document_build by reference, so no field-cache lookup
+    # exists on the lane. The offsets freeze once at require under the
+    # same #456 law anyway, so any future entry-struct consumer reads
+    # by explicit offset, never Struct#[] (the layout IS armed: op/len
+    # share a cache slot on some ruby builds).
     class BuildEntry < ::FFI::Struct
       layout op: :uint8, style: :uint8, reserved: :uint16, off: :uint32, len: :uint32
     end
+    BUILD_ENTRY_OFFSET = BuildEntry.members.to_h do |member|
+      [member, BuildEntry.offset_of(member)]
+    end.freeze
     attach_function :yeptris_document_build,
                     %i[yeptris_document pointer size_t pointer size_t], :int
     # the bulk build's probe (the MARSHAL/MARSHAL_JSON pattern, engine
