@@ -21,28 +21,90 @@ RACTOR_SUPPORTED = defined?(Ractor) && Gem::Version.new(RUBY_VERSION) >= Gem::Ve
 # runtime's ffi actually supports Ractors.
 # The probe itself spawns a Ractor — it must NOT run on the 3.0 VM
 # (it would crash the process the gate exists to protect).
-RACTOR_FFI_CAPABLE = if RACTOR_SUPPORTED
-  begin
-    probe = Ractor.new do
-      begin
+#
+# Ruby 4.0 removed Ractor#take (#460): the join+receive API is
+# Ractor#value there. Feature-probe, never assume take — the old
+# probe called take unconditionally, raised NoMethodError, flipped
+# RACTOR_FFI_CAPABLE false and silently skipped EVERY Ractor example
+# on every 4.0 CI leg (the very ruby the production reports run).
+RACTOR_VALUE = lambda do |ractor|
+  ractor.respond_to?(:value) ? ractor.value : ractor.take
+end
+
+# The skip is LOUD: the probe's own failure rides the pending message
+# (a silent early return is how the 4.0 gap hid for a release).
+RACTOR_FFI_PROBE_ERROR = []
+RACTOR_FFI_CAPABLE =
+  if RACTOR_SUPPORTED
+    begin
+      probe = Ractor.new do
         Yeptris::FFI.yeptris_version.to_s
         true
-      rescue RuntimeError
+      rescue RuntimeError => e
+        e.message
+      end
+      result = RACTOR_VALUE.call(probe)
+      if result == true
+        true
+      else
+        RACTOR_FFI_PROBE_ERROR << result.to_s
         false
       end
+    rescue StandardError => e
+      RACTOR_FFI_PROBE_ERROR << "#{e.class}: #{e.message}"
+      false
     end
-    probe.take
-  rescue StandardError
+  else
     false
   end
-else
-  false
+
+# The face work the Ractor children call. Methods on a module, not
+# Procs: a Proc cannot cross a Ractor boundary, a shareable module can.
+module Ractor460Faces
+  module_function
+
+  # The JSON tape face (lib/yeptris/json/tape.rb — Tape + Columns):
+  # every column read the #460 law covers, plus per-record #value
+  # (the Tape-side offs/lens/int_min readers).
+  def tape_capture(src)
+    t = Yeptris::JSON::Tape.parse(src)
+    begin
+      c = t.columns
+      vals = (0...t.count).map { |i| t.value(i) }
+      [t.count, t.kinds, vals,
+       c.kinds_bytes, c.offs_bytes, c.lens_bytes,
+       c.offs, c.lens, c.ints, c.floats, c.strs]
+    ensure
+      t.free
+    end
+  end
+
+  # The bulk build lane (BulkBuilder -> Document#build_entries ->
+  # serialize): the Psych facade (header: true rides EmitOptions) and
+  # the neutral dump, plus the two merge-key verdicts.
+  def dump_capture(payload, yaml_src)
+    psy = Yeptris::Psych.dump(payload)
+    [psy, Yeptris::YAML.dump(payload, header: true),
+     Yeptris::YAML.load(yaml_src), Yeptris::Psych.safe_load(psy)]
+  end
+
+  # A JSON fixture sized so every column read has real work (50 ids).
+  # Strict JSON: a "<<" member is an ordinary string key, never a YAML
+  # merge.
+  def tape_src
+    '{"a":[1,2.5,"x",true,null],"b":{"c":false},"<<":"literal","ids":[' +
+      (1..50).to_a.join(",") + "]}"
+  end
 end
 
 RSpec.describe "Ractor" do
   before do
     skip "Ractor aborts the 3.0 VM (core dump); 3.1+ runs it stable" unless RACTOR_SUPPORTED
-    skip "this ffi platform variant lacks Ractor support (un-shareable Proc; ffi >= 1.17 provides it)" unless RACTOR_FFI_CAPABLE
+    unless RACTOR_FFI_CAPABLE
+      skip "this ffi platform variant lacks Ractor support " \
+           "(#{RACTOR_FFI_PROBE_ERROR.first || 'the capability probe failed'}); " \
+           "ffi >= 1.17 provides it"
+    end
   end
 
   # The windows VM intermittently wedges `take` — the #264/#504 class.
@@ -51,9 +113,10 @@ RSpec.describe "Ractor" do
   # ("produces shareable results", 120s) — the wedge hits arbitrary
   # takes, not one burst. Bound every take at 60s: on windows an
   # expiry becomes a LOUD skip (data for the #504 observational
-  # ledger); everywhere else it stays a hard failure.
+  # ledger); everywhere else it stays a hard failure. Ruby 4.0's
+  # Ractor#value rides the same bound (RACTOR_VALUE).
   def take_bounded(ractor)
-    Timeout.timeout(60) { ractor.take }
+    Timeout.timeout(60) { RACTOR_VALUE.call(ractor) }
   rescue Timeout::Error
     if RUBY_PLATFORM =~ /mingw|mswin/
       skip "ractor take wedged on #{RUBY_PLATFORM} (the #264/#504 class)"
@@ -130,6 +193,70 @@ RSpec.describe "Ractor" do
       Ractor.new(yaml) do |src|
         last = nil
         25.times { last = Yeptris::ValueML.load_all_columns(src) }
+        last
+      end
+    end
+    results = rs.map { |r| take_bounded(r) }.compact
+    expect(results).to all(eq(expected))
+  end
+
+  # yeptris-ruby#460 — the JSON tape face (Tape + Tape::Columns), one
+  # of the two faces #456's follow-up named. Its field reads rode
+  # Struct#[]/[:int_min] on the class-level JsonTape layout, so any
+  # Ractor parsing/reading a tape shared the cache the #456 defect
+  # tears. The tape layout is armed on real boots (a ruby 3.3.12
+  # process image put kinds+offs+lens+int_min in ONE cache slot —
+  # reproduced there before the fix: torn :offs/:lens handed nil
+  # byteslices, "force_encoding on nil"). The face now reads by the
+  # frozen FFI::JSON_TAPE_OFFSET offsets; the pin runs the whole face
+  # (parse, count, kinds, per-record value, all four Columns readers)
+  # in 4 parallel Ractors x 25 rounds = x100, every result equal to
+  # the main-Ractor answer. Strict JSON has no YAML merge: the "<<"
+  # member is an ordinary string key of the tape's string column.
+  it "runs the JSON tape columns face inside parallel Ractors (the #460 tape pin, x100)" do
+    src = Ractor460Faces.tape_src
+    expected = Ractor460Faces.tape_capture(src)
+    expect(expected[2]).to include(1, 2.5, "x", true, nil)
+    # strict JSON has no merge: "<<" is an ordinary string key here
+    expect(expected[10]).to include("<<", "literal")
+    rs = 4.times.map do
+      Ractor.new(src) do |s|
+        last = nil
+        25.times { last = Ractor460Faces.tape_capture(s) }
+        last
+      end
+    end
+    results = rs.map { |r| take_bounded(r) }.compact
+    expect(results).to all(eq(expected))
+  end
+
+  # yeptris-ruby#460 — the dump/build lane (the issue's "BuildEntry"
+  # face). BulkBuilder packs 12-byte entries into ONE String and
+  # yeptris_document_build reads that buffer in C: the BuildEntry
+  # struct is never constructed or dereferenced, so the lane has no
+  # Struct#[] lookup (and the frozen BUILD_ENTRY_OFFSET exists for
+  # any future consumer). The struct writes the lane DID make —
+  # ParseOptions/EmitOptions []= — now ride frozen offsets too, so the
+  # whole load/dump lane is cache-free. The pin runs dump+load in 4
+  # parallel Ractors x 25 rounds and asserts BOTH merge-key
+  # directions: a real "<<" merges on load (never a literal key), and
+  # a literal "<<" key dumps with the explicit !!str tag so it
+  # re-loads literally (never a merge).
+  it "runs the bulk build lane inside parallel Ractors (the #460 build pin, x100)" do
+    payload = Ractor.make_shareable(
+      { "defaults" => { "a" => 1, "b" => 2 }, "item" => { "x" => "y" },
+        "<<" => "literal" }
+    )
+    yaml_src = "defaults: &d\n  a: 1\n  b: 2\nitem:\n  <<: *d\n  x: y\n"
+    expected = Ractor460Faces.dump_capture(payload, yaml_src)
+    expect(expected[0]).to include("!!str '<<'")
+    expect(expected[2]).to eq("defaults" => { "a" => 1, "b" => 2 },
+                              "item" => { "a" => 1, "b" => 2, "x" => "y" })
+    expect(expected[3]).to eq(payload)
+    rs = 4.times.map do
+      Ractor.new(payload, yaml_src) do |p, y|
+        last = nil
+        25.times { last = Ractor460Faces.dump_capture(p, y) }
         last
       end
     end

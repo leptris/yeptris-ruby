@@ -7,14 +7,21 @@ require "tempfile"
 # The stdlib file/stream-level singleton faces (#135) and the
 # binary-input UTF-8 tagging contract.
 RSpec.describe "Yeptris::Psych file faces" do
-  let(:path) do
-    f = Tempfile.new(%w[yep135 .yaml])
-    f.write("i: 1\ns: x\nd: 1979-05-27\n")
-    f.close
-    f.path
+  # yeptris-ruby#461: keep the Tempfile OBJECT referenced for the
+  # example's duration. The old `let(:path)` returned only the path,
+  # the object became garbage, and its finalizer unlinked the file
+  # mid-example (the intermittent ruby 3.0 leg failure on unrelated
+  # PRs). `let` memoizes the object on the example instance (alive to
+  # the example's end); `close!` unlinks exactly once, after.
+  let(:tempfile) do
+    @tempfile = Tempfile.new(%w[yep135 .yaml]).tap do |f|
+      f.write("i: 1\ns: x\nd: 1979-05-27\n")
+      f.close
+    end
   end
+  let(:path) { tempfile.path }
 
-  after { File.delete(path) rescue nil }
+  after { @tempfile&.close! }
 
   it "load_file / safe_load_file / unsafe_load_file / parse_file" do
     expect(Yeptris::Psych.load_file(path)).to eq("i" => 1, "s" => "x", "d" => Date.new(1979, 5, 27))

@@ -54,8 +54,12 @@ class Yeptris::Document
         Yeptris::FFI.yeptris_parse(yaml, yaml.bytesize, status)
       else
         opts = Yeptris::FFI::ParseOptions.new
-        opts[:schema] = schema == :compat_11 ? Yeptris::FFI::SCHEMA_11_COMPAT : Yeptris::FFI::SCHEMA_12_CORE
-        opts[:max_depth] = max_depth
+        # Ractor boundary (#460): write by frozen offset, never
+        # Struct#[]= (the cache-writing call the #456 law bans).
+        poff = Yeptris::FFI::PARSE_OPTIONS_OFFSET
+        omp = opts.to_ptr
+        omp.put_int32(poff[:schema], schema == :compat_11 ? Yeptris::FFI::SCHEMA_11_COMPAT : Yeptris::FFI::SCHEMA_12_CORE)
+        omp.put_int32(poff[:max_depth], max_depth)
         Yeptris::FFI.yeptris_parse_ex(yaml, yaml.bytesize, opts, status)
       end
     if doc.null?
@@ -216,10 +220,14 @@ class Yeptris::Document
     ptr =
       if canonical || !best_width.zero? || explicit_doc_start
         opts = Yeptris::FFI::EmitOptions.new
-        opts[:size] = Yeptris::FFI::EmitOptions.size
-        opts[:canonical] = canonical ? 1 : 0
-        opts[:best_width] = best_width
-        opts[:explicit_doc_start] = explicit_doc_start ? 1 : 0
+        # Ractor boundary (#460): write by frozen offset, never
+        # Struct#[]= (the cache-writing call the #456 law bans).
+        eoff = Yeptris::FFI::EMIT_OPTIONS_OFFSET
+        omp = opts.to_ptr
+        omp.put_uint32(eoff[:size], Yeptris::FFI::EmitOptions.size)
+        omp.put_int32(eoff[:canonical], canonical ? 1 : 0)
+        omp.put_int32(eoff[:best_width], best_width)
+        omp.put_int32(eoff[:explicit_doc_start], explicit_doc_start ? 1 : 0)
         Yeptris::FFI.yeptris_serialize_ex(@c_ptr, opts, len)
       else
         Yeptris::FFI.yeptris_serialize(@c_ptr, len)

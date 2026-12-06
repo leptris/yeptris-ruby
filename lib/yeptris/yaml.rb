@@ -221,8 +221,11 @@ module Yeptris
       yaml = Yeptris.read_input(yaml)
       yaml = yaml.to_s
       opts = FFI::ParseOptions.new
-      opts[:schema] = schema == :compat_11 ? FFI::SCHEMA_11_COMPAT : FFI::SCHEMA_12_CORE
-      opts[:max_depth] = max_depth
+      # Ractor boundary (#460): frozen-offset writes, never Struct#[]=.
+      poff = FFI::PARSE_OPTIONS_OFFSET
+      omp = opts.to_ptr
+      omp.put_int32(poff[:schema], schema == :compat_11 ? FFI::SCHEMA_11_COMPAT : FFI::SCHEMA_12_CORE)
+      omp.put_int32(poff[:max_depth], max_depth)
       it = FFI.yeptris_stream_iter_new(yaml, yaml.bytesize, opts)
       doc_p = ::FFI::MemoryPointer.new(:pointer)
       idx_p = ::FFI::MemoryPointer.new(:size_t)
