@@ -133,4 +133,32 @@ RSpec.describe "Yeptris::JSON.dump (the native face, yeptris-ruby#445)",
       expect(dump_via_ffi_routes(named.new([1, 2]))).to eq("[1,2]")
     end
   end
+
+  # leptris/yeptris#1844: a string opened the buffer at n + 2 — one
+  # output byte per input byte — but a \u00xx escape writes six for one,
+  # and the run after an escape was written unchecked, so it overran the
+  # buffer whenever the output crossed the capacity the opening reserve
+  # had rounded up to. One control character at offset 434 with 40 bytes
+  # after it crashed the VM on arm64-darwin, in every run.
+  context "a string carrying an escape (leptris/yeptris#1844)" do
+    it "dumps the crash shape" do
+      message = ("x" * 434) + "\x0B" + ("y" * 40)
+      host = { prog: "relaton-db", message: message, severity: "INFO" }
+      expect(::Yeptris::JSON.dump(host)).to eq JSON.generate(host)
+    end
+
+    it "stays byte-identical to JSON.generate across the escape, its offset and the run after it" do
+      [0x00, 0x01, 0x0B, 0x1B, 0x1F, 0x09, 0x0A, 0x22, 0x5C].each do |byte|
+        (0..520).step(2) do |offset|
+          [0, 1, 10, 40, 41, 100].each do |tail|
+            message = ("x" * offset) + byte.chr(Encoding::UTF_8) + ("y" * tail)
+            [{ prog: "relaton-db", message: message, severity: "INFO" }, [message],
+             { "k\ty" => message }].each do |host|
+              expect(::Yeptris::JSON.dump(host)).to eq JSON.generate(host)
+            end
+          end
+        end
+      end
+    end
+  end
 end

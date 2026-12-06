@@ -112,6 +112,10 @@ static const unsigned char yep_jb_esc[256] = {
 static void jb_string(jb* b, VALUE s) {
     const char* p = RSTRING_PTR(s);
     long n = RSTRING_LEN(s);
+    /* n + 2 covers an escape-free string whole; an escape writes more
+     * bytes than it consumes (\u00xx: six for one), so every write after
+     * the first escape is checked — an unchecked run then overran the
+     * buffer (leptris/yeptris#1844) */
     if (!jb_reserve(b, (size_t)n + 2)) {
         return;
     }
@@ -123,7 +127,7 @@ static void jb_string(jb* b, VALUE s) {
             i++;
             continue;
         }
-        JB_PUT(b, p + start, i - start);
+        JB_PUT_CHECK(b, p + start, i - start);
         switch (c) {
         case '"':
             JB_PUT_CHECK(b, "\\\"", 2);
@@ -160,6 +164,8 @@ static void jb_string(jb* b, VALUE s) {
         i++;
         start = i;
     }
+    /* the last run, with room for the closing quote */
+    if (!jb_reserve(b, (size_t)(n - start) + 1)) return;
     JB_PUT(b, p + start, n - start);
     b->ptr[b->len++] = '"';
 }
