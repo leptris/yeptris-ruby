@@ -82,7 +82,12 @@ module Yeptris
         # mutable crosses a Ractor boundary.
         @mem = tape.to_ptr
         @off = ::Yeptris::FFI::JSON_TAPE_OFFSET
-        ObjectSpace.define_finalizer(self, self.class.finalize(tape.to_ptr, freed))
+        # #460: main-Ractor-only backstop (MRI's finalizer table
+        # desyncs under parallel-Ractor define/undefine: the tape pin
+        # aborted ruby 3.4.13 with "FL_FINALIZE flag is set, but
+        # finalizers are not found"). A tape created inside a Ractor
+        # is caller-owned — #free is required.
+        Yeptris.define_gc_finalizer(self, self.class.finalize(tape.to_ptr, freed))
       end
 
       def self.finalize(ptr, freed)
@@ -150,7 +155,7 @@ module Yeptris
         return if @freed.flag
 
         @freed.flag = true
-        ObjectSpace.undefine_finalizer(self)
+        Yeptris.undefine_gc_finalizer(self)
         ::Yeptris::FFI.yeptris_tape_free(@tape.to_ptr)
         nil
       end
@@ -314,7 +319,7 @@ module Yeptris
         # pure-FFI reads serve instead — the same frozen-offset
         # contract, same results, just slower.
         def native_fast_path?
-          NATIVE && (!defined?(::Ractor) || ::Ractor.current.equal?(::Ractor.main))
+          NATIVE && ::Yeptris.main_ractor?
         end
 
         def ensure_alive!

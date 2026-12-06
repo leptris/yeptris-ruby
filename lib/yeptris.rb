@@ -56,6 +56,35 @@ module Yeptris
     NativeLayout.bundle_feature
   end
 
+  # Whether the caller runs on the main Ractor. The one predicate for
+  # every Ractor-boundary policy (GC finalizers, the native fast
+  # paths), so no face re-derives it.
+  # @api private
+  def self.main_ractor?
+    !defined?(::Ractor) || ::Ractor.current.equal?(::Ractor.main)
+  end
+
+  # The GC-backstop finalizer registry (yeptris-ruby#460). MRI's
+  # PROCESS-WIDE ObjectSpace finalizer table desynchronizes when
+  # define_finalizer/undefine_finalizer run concurrently from
+  # non-main Ractors: a later GC aborts with "FL_FINALIZE flag is
+  # set, but finalizers are not found" (ruby 3.4.13 CI abort on the
+  # #460 tape/build Ractor pins; reproduced by parallel Ractors
+  # churning handle create/free). Every C handle below therefore
+  # registers and retires its backstop ONLY on the main Ractor. A
+  # handle created inside a Ractor is caller-owned: #free is required
+  # (the class docs already say so); without it the C block leaks
+  # instead of taking the VM down.
+  # @api private
+  def self.define_gc_finalizer(obj, finalizer)
+    ObjectSpace.define_finalizer(obj, finalizer) if main_ractor?
+  end
+
+  # @api private
+  def self.undefine_gc_finalizer(obj)
+    ObjectSpace.undefine_finalizer(obj) if main_ractor?
+  end
+
   autoload :Document, "yeptris/document"
   autoload :Node, "yeptris/node"
   autoload :YAML, "yeptris/yaml"
