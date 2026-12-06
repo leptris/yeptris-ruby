@@ -99,6 +99,17 @@ module Yeptris
     # call each, and the walk indexes tight arrays (no 7-slot stride).
     # Semantics are IDENTICAL to the record walk — the two bodies are
     # maintained in lockstep; field-access shape is the only difference.
+    #
+    # Ractor boundary (#456): the reads go by the FROZEN layout offsets
+    # (FFI::VALUE_COLUMNS_OFFSET), never Struct#[] — ffi's per-layout
+    # field cache is written unsynchronized by every Ractor sharing the
+    # class-level layout, and a torn slot handed a :pointer query the
+    # :count size_t field (read_bytes on an Integer, run 47607340219).
+    # get_pointer(offset) wraps a fresh FFI::Pointer per read, so the
+    # read_bytes receiver is structurally a Pointer (a NULL column — the
+    # zero-entry drain — routes to the NULL singleton, as before). No
+    # mutable state crosses a Ractor boundary here: the only shared
+    # objects are the immutable layout and the frozen offsets hash.
     def load_all_columns(yaml, schema: :compat_11)
       yaml = Yeptris.read_input(yaml)
       yaml = yaml.to_s
@@ -111,15 +122,19 @@ module Yeptris
       raise ParseError, FFI.last_error_message if st != FFI::OK
 
       begin
-        n = cols[:count]
-        kinds = cols[:kinds].read_bytes(n).unpack("C*")
-        tags = cols[:tags].read_bytes(n).unpack("C*")
-        ikeys = cols[:is_keys].read_bytes(n).unpack("C*")
-        bools = cols[:bools].read_bytes(n).unpack("C*")
-        offs = cols[:offs].read_bytes(n * 4).unpack("V*")
-        lens = cols[:lens].read_bytes(n * 4).unpack("V*")
-        pays = cols[:payloads].read_bytes(n * 8).unpack("q<*")
-        arena_bytes = cols[:arena].read_bytes(cols[:arena_len])
+        mem = cols.to_ptr
+        col_off = FFI::VALUE_COLUMNS_OFFSET
+        n = FFI.read_c_size_t(mem)
+        kinds = mem.get_pointer(col_off[:kinds]).read_bytes(n).unpack("C*")
+        tags = mem.get_pointer(col_off[:tags]).read_bytes(n).unpack("C*")
+        ikeys = mem.get_pointer(col_off[:is_keys]).read_bytes(n).unpack("C*")
+        bools = mem.get_pointer(col_off[:bools]).read_bytes(n).unpack("C*")
+        offs = mem.get_pointer(col_off[:offs]).read_bytes(n * 4).unpack("V*")
+        lens = mem.get_pointer(col_off[:lens]).read_bytes(n * 4).unpack("V*")
+        pays = mem.get_pointer(col_off[:payloads]).read_bytes(n * 8).unpack("q<*")
+        arena_bytes = mem.get_pointer(col_off[:arena]).read_bytes(
+          FFI.read_c_size_t(mem, col_off[:arena_len])
+        )
         arena_bytes.force_encoding(Encoding::UTF_8)
         walk_columns(kinds, tags, ikeys, bools, offs, lens, pays, arena_bytes,
                       schema == :compat_11)
