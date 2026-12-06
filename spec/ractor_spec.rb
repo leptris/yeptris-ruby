@@ -95,4 +95,45 @@ RSpec.describe "Ractor" do
       6.times.map { |n| { "k" => "v#{n}", "l" => [n, n + 1] } }
     )
   end
+
+  # yeptris-ruby#456 family: the columns lane inside parallel Ractors.
+  # The merge key refuses the marshal lane (ValueML.marshal_lane_ok?),
+  # so this fixture rides load_all_columns INSIDE each Ractor — the
+  # lane behind three intermittent CI failures (run 47607340219,
+  # macos-15-intel: "undefined method 'read_bytes' for an instance of
+  # Integer" at the column reads; run 47623105695, ubuntu: length-on-
+  # nil in str_to_value from out-of-arena byteslice bounds; windows:
+  # the "<<"/TAG_MERGE marker surviving as a literal key when the tag
+  # bytes arrived from the wrong column). Root cause: ffi's Struct#[]
+  # consults a per-layout field cache — a 256-row slot table ON the
+  # class-level layout object, written UNSYNCHRONIZED (fieldName store,
+  # then field store) by every Ractor sharing the class. Colliding
+  # field names (a symbol-bits birthday over the 256 rows) tear under
+  # parallel Ractors and a reader receives another field's StructField:
+  # a size_t where a pointer was asked (the Integer), or the wrong
+  # column's bytes (corrupted offsets/lengths -> the nil; corrupted
+  # tags -> the surviving "<<"). The face now reads by the frozen
+  # FFI::VALUE_COLUMNS_OFFSET offsets and never calls Struct#[]
+  # Ractor-reachably — nothing mutable crosses a Ractor boundary; every
+  # read_bytes receiver is a fresh FFI::Pointer built by get_pointer.
+  # The pin: 4 parallel Ractors x 25 rounds = x100 loads, every result
+  # equal to the main-Ractor answer, the applied merge included ("<<"
+  # must merge, never survive as data). Against the defect this fires
+  # when the process's slot collision and the scheduling align (the CI
+  # legs did); with the offsets contract the lane is clean regardless
+  # of both.
+  it "runs the columns lane inside parallel Ractors (the #456 family pin, x100)" do
+    yaml = "defaults: &d\n  a: 1\n  b: 2\nitem:\n  <<: *d\n  x: y\n"
+    expected = Yeptris::ValueML.load_all_columns(yaml)
+    expect(expected.first["item"]).to eq("a" => 1, "b" => 2, "x" => "y")
+    rs = 4.times.map do
+      Ractor.new(yaml) do |src|
+        last = nil
+        25.times { last = Yeptris::ValueML.load_all_columns(src) }
+        last
+      end
+    end
+    results = rs.map { |r| take_bounded(r) }.compact
+    expect(results).to all(eq(expected))
+  end
 end

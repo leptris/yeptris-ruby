@@ -293,6 +293,31 @@ module Yeptris
              :bools, :pointer, :arena, :pointer
     end
 
+    # Columnar drain, Ractor boundary (yeptris-ruby#456): ffi's Struct#[]
+    # rides a per-layout field cache — a 256-row slot table ON the layout
+    # object, written UNSYNCHRONIZED on every lookup (ext/ffi_c/Struct.c
+    # struct_field: fieldName store, then field store). Slots are indexed
+    # by (symbol bits >> 8) & 0xff, so a layout's field names collide per
+    # process (birthday over 256 rows; the colliding pair varies per
+    # boot), and parallel Ractors sharing the class-level layout tear a
+    # colliding slot: a reader that matches the torn fieldName receives
+    # the OTHER field's StructField — on ValueColumns a :pointer query can
+    # receive :count's size_t field, the read_bytes-on-Integer
+    # NoMethodError of #456 (seen once: run 47607340219, job Spec on
+    # macos-15-intel). The law: NO Struct#[]/#[]= in Ractor-reachable
+    # faces. These offsets freeze once here (main Ractor, plain
+    # rb_hash_aref lookups — StructLayout#[] never touches the cache),
+    # and ValueML.load_all_columns reads every field by explicit offset:
+    # get_pointer(offset) wraps the raw address in a fresh FFI::Pointer
+    # on EVERY read (a NULL column routes to the NULL singleton, as
+    # before), so nothing mutable is shared and no bare Integer can
+    # reach read_bytes. Same shape per read as Struct#[] (which also
+    # allocates its Pointer per read); the bulk one-call-per-column
+    # reads the benchmarks price are untouched.
+    VALUE_COLUMNS_OFFSET = ValueColumns.members.to_h do |member|
+      [member, ValueColumns.offset_of(member)]
+    end.freeze
+
     # Marshal 4.8 emission (TODO.restructure/21): the C side converts
     # value records directly into Ruby's wire format; the binding
     # materializes the whole graph with one core-C Marshal.load call
@@ -419,11 +444,12 @@ module Yeptris
     # except ILP32 armv7, where it is 4). The ffi gem (1.17.4) has no
     # read_size_t, so dispatch on the measured type size: read_uint64
     # on a 4-byte :size_t buffer ran out of bounds on arm-linux (the
-    # 0.6.18.1 armv7 smoke, valueml.rb:118).
+    # 0.6.18.1 armv7 smoke, valueml.rb:118). `off` reaches INTO a
+    # struct (the #456 boundary reads use it for ValueColumns members).
     SIZE_T_WIDTH = ::FFI.type_size(:size_t)
 
-    def self.read_c_size_t(ptr)
-      SIZE_T_WIDTH == 8 ? ptr.read_uint64 : ptr.read_uint32
+    def self.read_c_size_t(ptr, off = 0)
+      SIZE_T_WIDTH == 8 ? ptr.get_uint64(off) : ptr.get_uint32(off)
     end
 
     module Owned
