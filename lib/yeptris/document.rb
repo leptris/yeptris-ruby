@@ -42,7 +42,10 @@ class Yeptris::Document
     # always yields the same Ruby object (identity for aliases/eql?),
     # cleared at free — no stale entries, no GC-race weak maps.
     @wrapper_cache = {}
-    ObjectSpace.define_finalizer(self, self.class.finalize(c_ptr)) unless c_ptr.null?
+    # #460: the backstop is main-Ractor-only (MRI's finalizer table
+    # desyncs under parallel-Ractor define/undefine); a document
+    # created inside a Ractor is caller-owned and must be #free'd.
+    Yeptris.define_gc_finalizer(self, self.class.finalize(c_ptr)) unless c_ptr.null?
   end
 
   def self.parse(yaml, schema: :core_12, max_depth: 0)
@@ -122,7 +125,7 @@ class Yeptris::Document
   # WITHOUT a finalizer; the wrapper's lifetime follows the owner.
   def self.without_finalizer(c_ptr, source = nil)
     doc = new(c_ptr, Freed.new(:alive), :core_12, source)
-    ObjectSpace.undefine_finalizer(doc)
+    Yeptris.undefine_gc_finalizer(doc)
     doc
   end
 
@@ -136,7 +139,7 @@ class Yeptris::Document
     @freed.state = :freed
     # stop the GC finalizer BEFORE the C free — it captures the same
     # pointer, and its firing after this free is the double free
-    ObjectSpace.undefine_finalizer(self)
+    Yeptris.undefine_gc_finalizer(self)
     @wrapper_cache.clear
     Yeptris::FFI.yeptris_document_free(@c_ptr)
   end

@@ -87,7 +87,9 @@ module Yeptris
         @doc = doc
         @freed = Freed.new(false)
         @cache = {}
-        ObjectSpace.define_finalizer(self, self.class.finalize(c_ptr, @freed))
+        # #460: main-Ractor-only backstop (MRI's finalizer table
+        # desyncs under parallel-Ractor define/undefine).
+        Yeptris.define_gc_finalizer(self, self.class.finalize(c_ptr, @freed))
         # the eager str pass (the DOM borrow law): read every str
         # column NOW, while the document is certainly alive
         return unless @doc && plan
@@ -151,7 +153,7 @@ module Yeptris
         return if @freed.flag
 
         @freed.flag = true
-        ObjectSpace.undefine_finalizer(self)
+        Yeptris.undefine_gc_finalizer(self)
         ::Yeptris::FFI.yeptris_plan_result_free(@c_ptr)
         nil
       end

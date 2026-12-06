@@ -176,7 +176,9 @@ module Yeptris
 
         @c_ptr = c_ptr
         @freed = Freed.new(:alive)
-        ObjectSpace.define_finalizer(self, self.class.finalize(c_ptr)) unless c_ptr.null?
+        # #460: main-Ractor-only backstop (MRI's finalizer table
+        # desyncs under parallel-Ractor define/undefine).
+        Yeptris.define_gc_finalizer(self, self.class.finalize(c_ptr)) unless c_ptr.null?
       end
 
       # Validates one instance stream against the retained model.
@@ -201,7 +203,7 @@ module Yeptris
         return if @freed.state == :freed
 
         @freed.state = :freed
-        ObjectSpace.undefine_finalizer(self)
+        Yeptris.undefine_gc_finalizer(self)
         FFI.yeptris_schema_free(@c_ptr)
       end
 

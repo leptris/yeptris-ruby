@@ -213,6 +213,13 @@ RSpec.describe "Ractor" do
   # in 4 parallel Ractors x 25 rounds = x100, every result equal to
   # the main-Ractor answer. Strict JSON has no YAML merge: the "<<"
   # member is an ordinary string key of the tape's string column.
+  # The pin also exercises handle create/free churn: MRI's process-wide
+  # finalizer table desyncs when ObjectSpace finalizers are defined or
+  # undefined from parallel Ractors (its first CI run aborted ruby
+  # 3.4.13 with "FL_FINALIZE flag is set, but finalizers are not
+  # found"), so every handle backstop is main-Ractor-only now
+  # (Yeptris.define_gc_finalizer; a Ractor-created handle is
+  # caller-owned and must be #free'd).
   it "runs the JSON tape columns face inside parallel Ractors (the #460 tape pin, x100)" do
     src = Ractor460Faces.tape_src
     expected = Ractor460Faces.tape_capture(src)
