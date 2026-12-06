@@ -14,11 +14,15 @@
  * compiled in from the vendored emit/float/fpconv.c (the json-gem
  * byte shape, yeptris#651) — and strings escape with the writer's
  * minimal set (quote, backslash, the two-char controls, \u00xx for
- * the rest; 0x7F and non-ASCII pass through raw). The behavioral
- * contract is the per-node place_obj route's (lib/yeptris/json.rb):
- * Date/Time print iso8601, Symbols their name, non-String keys to_s,
- * NaN/Infinity as the quoted words the JSON writer gives a non-number
- * plain scalar, anything else is a DumpError naming the class. */
+ * the rest; 0x7F and non-ASCII pass through raw). A string in
+ * another TEXT encoding is transcoded to UTF-8 first — the output is
+ * UTF-8 (yeptris-ruby#455: the walk used to write RSTRING_PTR without
+ * consulting the encoding, so a UTF-16 string came out as its bytes).
+ * The behavioral contract is the per-node place_obj route's
+ * (lib/yeptris/json.rb): Date/Time print iso8601, Symbols their name,
+ * non-String keys to_s, NaN/Infinity as the quoted words the JSON
+ * writer gives a non-number plain scalar, anything else is a
+ * DumpError naming the class. */
 #include <ruby.h>
 #include <ruby/version.h>
 #include <ruby/encoding.h>
@@ -45,7 +49,8 @@
  * a document deeper than the parser accepts cannot round-trip. */
 #define YEP_JB_MAX_DEPTH 1000
 
-enum { YEP_JB_OK = 0, YEP_JB_UNSUPPORTED = 1, YEP_JB_TOO_DEEP = 2, YEP_JB_NO_MEMORY = 3 };
+enum { YEP_JB_OK = 0, YEP_JB_UNSUPPORTED = 1, YEP_JB_TOO_DEEP = 2, YEP_JB_NO_MEMORY = 3,
+       YEP_JB_BAD_ENCODING = 4 };
 
 typedef struct {
     char* ptr;
@@ -54,7 +59,9 @@ typedef struct {
     VALUE root;
     long depth;
     int err;
-    VALUE err_cls; /* classes are permanent objects: safe outside GC scope */
+    VALUE err_cls;     /* classes are permanent objects: safe outside GC scope */
+    VALUE err_enc;     /* the encoding name (a String, marked through the jb on the C stack) */
+    VALUE err_reason;  /* the transcoder's message (same) */
 } jb;
 
 static void jb_value(jb* b, VALUE v);
@@ -109,7 +116,70 @@ static const unsigned char yep_jb_esc[256] = {
  * compares the bytes — a C array element is not an integral constant
  * expression, so _Static_assert cannot pin it) */
 
+/* ---- string encodings (yeptris-ruby#455) ------------------------------
+ * The output is UTF-8, and a string's DECLARED encoding is honored:
+ *  - UTF-8, US-ASCII and ASCII-8BIT are TRUSTED (Marshal's own
+ *    nameless three): their bytes are written as they are, unvalidated.
+ *    The hot path pays ONE index compare; the binary pass-through the
+ *    parity corpus pins ("\xFF\xFE".b) stays.
+ *  - Any other encoding is text. ASCII-only bytes already ARE the text
+ *    (every ASCII-compatible encoding agrees on them); the rest is
+ *    transcoded to UTF-8 — UTF-16/32, ISO-8859-*, Shift_JIS, CP1252…
+ *  - A transcode failure (a string broken in its own encoding, a dummy
+ *    encoding, an unconvertible byte) is a DumpError naming the
+ *    encoding — never a silent byte-wise write.
+ * lib/yeptris/json.rb's dump_text answers the same rule for the FFI
+ * routes; spec/json_dump_encodings_spec.rb pins the bytes on both. */
+static int yep_jb_enc_utf8 = -1;
+static int yep_jb_enc_usascii;
+static int yep_jb_enc_binary;
+
+static void yep_jb_init_encodings(void) {
+    yep_jb_enc_utf8 = rb_utf8_encindex();
+    yep_jb_enc_usascii = rb_usascii_encindex();
+    yep_jb_enc_binary = rb_ascii8bit_encindex();
+}
+
+/* String#encode(str, UTF-8) with the default (raising) converter flags:
+ * InvalidByteSequenceError / UndefinedConversionError /
+ * ConverterNotFoundError, each carrying the reason. */
+static VALUE yep_jb_encode_body(VALUE str) {
+    return rb_str_encode(str, rb_enc_from_encoding(rb_utf8_encoding()), 0, Qnil);
+}
+
+static ID yep_jb_message;
+
+/* The UTF-8 twin of a text string in another encoding, or Qnil with
+ * the error recorded (the raise happens after the walk, like every
+ * other dump error — rb_ensure owns the buffer). The exported string
+ * is a C-stack local: the conservative GC sees it through the walk. */
+static VALUE yep_jb_to_utf8(jb* b, VALUE str) {
+    int state = 0;
+    VALUE out = rb_protect(yep_jb_encode_body, str, &state);
+    if (state) {
+        VALUE exc = rb_errinfo();
+        rb_set_errinfo(Qnil);
+        b->err = YEP_JB_BAD_ENCODING;
+        b->err_enc = rb_str_new_cstr(rb_enc_name(rb_enc_get(str)));
+        b->err_reason = rb_funcall(exc, yep_jb_message, 0);
+        return Qnil;
+    }
+    return out;
+}
+
 static void jb_string(jb* b, VALUE s) {
+    /* RB_ENCODING_GET (rb_enc_get_index's public inline alias): a flag
+     * read for every standard encoding — no call into libruby on the
+     * hot path, where the first compare answers "UTF-8" and the walk
+     * continues exactly as before */
+    int idx = RB_ENCODING_GET(s);
+    if (idx != yep_jb_enc_utf8 && idx != yep_jb_enc_usascii && idx != yep_jb_enc_binary &&
+        rb_enc_str_coderange(s) != ENC_CODERANGE_7BIT) {
+        s = yep_jb_to_utf8(b, s);
+        if (b->err) {
+            return;
+        }
+    }
     const char* p = RSTRING_PTR(s);
     long n = RSTRING_LEN(s);
     /* n + 2 covers an escape-free string whole; an escape writes more
@@ -389,6 +459,8 @@ VALUE yep_rb_dump_json(VALUE obj) {
     b.root = obj;
     if (yep_jb_iso8601 == 0) {
         yep_jb_iso8601 = rb_intern("iso8601");
+        yep_jb_message = rb_intern("message");
+        yep_jb_init_encodings(); /* once per process: the per-string check is a bare compare */
     }
     /* rb_ensure: an exception inside the walk (Date#iso8601 without
      * `time` loaded, a key whose to_s raises) must not leak the buffer */
@@ -406,6 +478,15 @@ VALUE yep_rb_dump_json(VALUE obj) {
                  "cannot dump %"PRIsVALUE": unsupported object "
                  "(JSON.generate calls to_json on custom types)",
                  rb_class_path(b.err_cls));
+    }
+    /* ASCII-only format: rb_raise's buffer starts binary, and a
+     * non-ASCII literal here would meet the UTF-8 reason as a
+     * CompatibilityError raised while raising */
+    if (b.err == YEP_JB_BAD_ENCODING) {
+        rb_raise(rb_path2class("Yeptris::JSON::DumpError"),
+                 "cannot dump a String in %"PRIsVALUE": %"PRIsVALUE
+                 " (JSON.dump writes UTF-8; encode the string to UTF-8 first)",
+                 b.err_enc, b.err_reason);
     }
     VALUE s = rb_utf8_str_new(b.ptr == NULL ? "" : b.ptr, b.ptr == NULL ? 0 : (long)b.len);
     free(b.ptr);
