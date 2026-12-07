@@ -28,36 +28,70 @@ module Yeptris
     # whose shape disagrees with the plan (walk).
     class Error < ::Yeptris::Error; end
 
-    # A compiled plan. The engine handle rides an AutoPointer (freed
-    # at GC); #free releases it eagerly.
+    # A compiled plan. #free releases it eagerly.
+    #
+    # OWNERSHIP (yeptris-ruby#466, the #460 finalizer law): the engine
+    # handle is a PLAIN FFI::Pointer owned by this wrapper — never an
+    # FFI::AutoPointer, whose constructor calls
+    # ObjectSpace.define_finalizer on WHATEVER Ractor builds it. MRI's
+    # process-wide finalizer table desyncs under parallel-Ractor
+    # define/undefine (a later GC aborts with "FL_FINALIZE flag is set,
+    # but finalizers are not found"), so the GC backstop registers
+    # through Yeptris.define_gc_finalizer — the MAIN Ractor only:
+    #
+    # * main Ractor (the ordinary case): a plan left to GC frees
+    #   itself, exactly as before;
+    # * a child Ractor: the plan is CALLER-OWNED — #free is required,
+    #   and a plan dropped without it leaks its C block (a leak, never
+    #   a VM abort).
     class Plan
+      # Shared between the instance and its GC finalizer (Procs close
+      # over variables by reference — the Document pattern): #free and
+      # the finalizer flip the SAME flag, so no plan is freed twice.
+      Freed = Struct.new(:flag)
+
       # @api private — minted by .compile
       def initialize(c_ptr)
-        @c_ptr = ::FFI::AutoPointer.new(
-          c_ptr, self.class.method(:release_handle)
-        )
-        @freed = false
+        unless c_ptr.is_a?(::FFI::Pointer)
+          raise ArgumentError,
+                "a plan FFI pointer is required — compile plans with " \
+                "Yeptris::Plan.compile"
+        end
+        @c_ptr = c_ptr
+        @freed = Freed.new(false)
+        # #460/#466: the backstop is main-Ractor-only (MRI's finalizer
+        # table desyncs under parallel-Ractor define/undefine).
+        Yeptris.define_gc_finalizer(self, self.class.finalize(c_ptr, @freed)) unless c_ptr.null?
       end
 
-      def self.release_handle(ptr)
-        ::Yeptris::FFI.yeptris_plan_free(ptr)
+      # Pointer-only finalizer (Document's law): no Ruby objects, no
+      # wrapper — a finalizer closing over the wrapper races its sweep.
+      def self.finalize(ptr, freed)
+        proc do
+          next if freed.flag
+
+          freed.flag = true
+          ::Yeptris::FFI.yeptris_plan_free(ptr)
+        end
       end
-      private_class_method :release_handle
 
       def column_count
         ::Yeptris::FFI.yeptris_plan_column_count(@c_ptr)
       end
 
       def free
-        return if @freed
+        return if @freed.flag
 
-        @freed = true
-        @c_ptr.free
+        @freed.flag = true
+        # retire the backstop BEFORE the C free — it captures the same
+        # pointer, and its firing after this free is the double free
+        Yeptris.undefine_gc_finalizer(self)
+        ::Yeptris::FFI.yeptris_plan_free(@c_ptr)
         nil
       end
 
       def freed?
-        @freed
+        @freed.flag
       end
 
       # @api private — the raw handle for the walk calls
