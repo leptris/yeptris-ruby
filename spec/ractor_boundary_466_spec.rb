@@ -128,6 +128,24 @@ RSpec.describe "Ractor boundary (#466)" do
         true, true, true
       ]
       raise "a child's handle reached the finalizer table: #{$defines.inspect}" unless $defines.empty?
+
+      # the contract's documented cost, executed: a child-Ractor handle
+      # dropped WITHOUT #free leaks its C block and must never take the
+      # VM down. These dropped handles are exactly the shape that
+      # desynced MRI's finalizer table before the fix (the off-main
+      # defines the tripwire above now forbids).
+      dropped = ::Ractor.new(spec, leaves) do |sp, lv|
+        20.times do
+          Yeptris::Plan.compile(sp)
+          Yeptris::JSON::Descriptor.build(kind: :seq, children: lv)
+        end
+        ::GC.start
+        :dropped
+      end
+      dropped_ok = dropped.respond_to?(:value) ? dropped.value : dropped.take
+      raise "the dropped-handle Ractor answered #{dropped_ok.inspect}" unless dropped_ok == :dropped
+      raise "a dropped child handle defined a finalizer: #{$defines.inspect}" unless $defines.empty?
+
       puts "RACTOR OK"
     RUBY
     lib = File.expand_path("../lib", __dir__)
