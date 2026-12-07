@@ -22,6 +22,15 @@
 # leaf. Slice one covers rows of scalar leaves — nested plans, the
 # YAML leg, and partial descriptors ride the board item
 # (TODO.restructure/87).
+#
+# OWNERSHIP (yeptris-ruby#466, the #460 finalizer law): a descriptor
+# owns ONE compiled plan behind its Handle. On the main Ractor the GC
+# backstop releases it when the descriptor is dropped (#free is
+# optional — the behavior the AutoPointer had); inside a child Ractor
+# no finalizer is installed, because MRI's process-wide finalizer table
+# desyncs under parallel-Ractor define/undefine, so the handle is
+# CALLER-OWNED and #free is required there (a leak otherwise, never a
+# VM abort).
 class Yeptris::JSON::Descriptor
   class Error < ::Yeptris::JSON::Error; end
 
@@ -43,9 +52,74 @@ class Yeptris::JSON::Descriptor
   LEAF_SPEC_NAMES = %w[int float str bool].freeze
   private_constant :LEAF_SPEC_NAMES
 
-  class Handle < ::FFI::AutoPointer
-    def self.release(ptr)
-      ::Yeptris::FFI.yeptris_plan_free(ptr)
+  # The compiled-plan handle (engine plan.h). It is a PLAIN FFI::Pointer
+  # plus the #460 GC backstop — never an FFI::AutoPointer, whose
+  # constructor calls ObjectSpace.define_finalizer on WHATEVER Ractor
+  # builds it (yeptris-ruby#466). MRI's process-wide finalizer table
+  # desyncs under parallel-Ractor define/undefine — a later GC aborts
+  # with "FL_FINALIZE flag is set, but finalizers are not found" — so
+  # the backstop registers through Yeptris.define_gc_finalizer, the
+  # MAIN Ractor only.
+  #
+  # OWNERSHIP: built on the main Ractor (the ordinary .build), the
+  # handle frees itself at GC exactly as the AutoPointer did; built
+  # inside a child Ractor it is CALLER-OWNED — Descriptor#free is
+  # required, and a descriptor dropped without it leaks its C block (a
+  # leak, never a VM abort).
+  #
+  # #to_ptr keeps the AddressLike convenience the AutoPointer carried:
+  # the handle still crosses every FFI plan call directly.
+  class Handle
+    # Shared between the instance and its GC finalizer (Procs close
+    # over variables by reference — the Document pattern): #free and
+    # the finalizer flip the SAME flag, so no handle is freed twice.
+    Freed = Struct.new(:flag)
+
+    # @api private — minted by .compile_handle
+    def initialize(ptr)
+      unless ptr.is_a?(::FFI::Pointer)
+        raise ArgumentError,
+              "a plan FFI pointer is required — build descriptors with " \
+              "Yeptris::JSON::Descriptor.build"
+      end
+      @ptr = ptr
+      @freed = Freed.new(false)
+      # #460/#466: the backstop is main-Ractor-only.
+      Yeptris.define_gc_finalizer(self, self.class.finalize(ptr, @freed)) unless ptr.null?
+    end
+
+    # Pointer-only finalizer (Document's law): no Ruby objects, no
+    # wrapper — a finalizer closing over the wrapper races its sweep.
+    def self.finalize(ptr, freed)
+      proc do
+        next if freed.flag
+
+        freed.flag = true
+        ::Yeptris::FFI.yeptris_plan_free(ptr)
+      end
+    end
+
+    # The raw pointer — the handle crosses the FFI plan calls directly.
+    def to_ptr
+      @ptr
+    end
+
+    # Releases the compiled plan. Idempotent, and safe after the
+    # descriptor's walks: every walk's C result is freed on return
+    # (nothing borrows the handle).
+    def free
+      return if @freed.flag
+
+      @freed.flag = true
+      # retire the backstop BEFORE the C free — it captures the same
+      # pointer (the Document law)
+      Yeptris.undefine_gc_finalizer(self)
+      ::Yeptris::FFI.yeptris_plan_free(@ptr)
+      nil
+    end
+
+    def freed?
+      @freed.flag
     end
   end
 
@@ -117,6 +191,25 @@ class Yeptris::JSON::Descriptor
   def initialize(handle, names)
     @handle = handle
     @names = names.dup.freeze
+  end
+
+  # Releases the compiled plan behind this descriptor (the ownership
+  # surface the AutoPointer handle used to hide — yeptris-ruby#466).
+  # Idempotent, and safe once the walks are done: every walk's C result
+  # is freed before it returns, so nothing borrows the handle.
+  #
+  # A descriptor built on the MAIN Ractor still frees itself at GC when
+  # #free is never called (the backstop the Handle registers); built
+  # inside a child Ractor it is caller-owned — #free is required there,
+  # or the compiled plan leaks.
+  def free
+    @handle.free
+  end
+
+  # Whether the compiled plan was released (by #free, or by the GC
+  # backstop).
+  def freed?
+    @handle.freed?
   end
 
   # Applies the plan to +json+ (String or IO): parse the tape, one C

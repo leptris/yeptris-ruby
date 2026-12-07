@@ -186,13 +186,13 @@ module Ractor463Faces
      Yeptris::Schema.load_records(src, schema: :compat_11, desc: DESC)]
   end
 
-  # The compiled plan crosses as its ADDRESS and is re-wrapped here
-  # WITHOUT an AutoPointer: ffi's AutoPointer defines a finalizer at
-  # construction, and MRI's process-wide finalizer table cannot take
-  # defines from non-main Ractors (the #460 law — "FL_FINALIZE flag is
-  # set, but finalizers are not found"). The main Ractor compiles, owns
-  # and frees the plan; the children only read through it (read-only
-  # sharing is the engine's concurrency contract).
+  # The compiled plan crosses as its ADDRESS: the main Ractor compiles,
+  # owns and frees it, and the children only read through it (read-only
+  # sharing is the engine's concurrency contract). A plan can also be
+  # COMPILED inside a child Ractor since #466 gave it the #460
+  # finalizer law — that path has its own pin (Ractor466Faces below);
+  # this borrowed-address shape is the PlanStr READ pin, and it keeps
+  # the handle count inside the children at zero.
   BorrowedPlan = ::Struct.new(:addr) do
     def c_ptr
       ::FFI::Pointer.new(addr)
@@ -298,6 +298,51 @@ module Ractor463Faces
       docs << (err ? [:error, err.message] : [doc])
     end
     [pull_status, slices, iter_error, iter_status, docs]
+  end
+end
+
+# The face work the #466 Ractor children call (the Ractor460Faces
+# pattern: methods on a shareable module, plain values in and out).
+# Both handle classes the #460 law missed are built, USED and released
+# INSIDE the caller's Ractor: Yeptris::Plan (compile, column_count)
+# and the Descriptor handle on both its legs (the JSON tape walk, the
+# YAML DOM walk). A handle built in a child Ractor is caller-owned —
+# #free is the release — so the capture frees every one of them and
+# proves the release is idempotent.
+module Ractor466Faces
+  module_function
+
+  PLAN_SPEC = '{"kind":"seq","children":[{"name":"id","kind":"int"},' \
+              '{"name":"name","kind":"str"}]}'
+
+  # shareable: the children receive it as a Ractor argument
+  LEAVES = Ractor.make_shareable(
+    [{ name: "id", kind: :int }, { name: "name", kind: :str }]
+  )
+
+  JSON_SRC = '[{"id":1,"name":"one"},{"id":2,"name":"two"}]'
+  YAML_SRC = "- id: 1\n  name: one\n- id: 2\n  name: two\n"
+
+  def handle_capture
+    plan = Yeptris::Plan.compile(PLAN_SPEC)
+    count = plan.column_count
+
+    json_desc = Yeptris::JSON::Descriptor.build(kind: :seq, children: LEAVES)
+    yaml_desc = Yeptris::YAML::Descriptor.build(kind: :seq, children: LEAVES)
+    json_rows = json_desc.walk(JSON_SRC).to_a
+    # one compile, many walks: the handle survives a walk untouched
+    reused = json_desc.walk(JSON_SRC).column("id")
+    yaml_rows = yaml_desc.walk(YAML_SRC).to_a
+
+    # caller-owned release, idempotent (the Document law)
+    json_desc.free
+    json_desc.free
+    yaml_desc.free
+    plan.free
+    plan.free
+
+    [count, json_rows, reused, yaml_rows,
+     json_desc.freed?, yaml_desc.freed?, plan.freed?]
   end
 end
 
@@ -633,5 +678,76 @@ RSpec.describe "Ractor" do
     end
     results = rs.map { |r| take_bounded(r) }.compact
     expect(results).to all(eq(expected))
+  end
+
+  # yeptris-ruby#466 — the two handles that were FFI::AutoPointers, and
+  # so defined a GC finalizer on WHATEVER Ractor built them: ffi's
+  # AutoPointer calls ObjectSpace.define_finalizer in its constructor
+  # (autopointer.rb), with no main-Ractor guard. MRI's process-wide
+  # finalizer table desyncs under parallel-Ractor define/undefine, and
+  # these two classes ALONE reproduce the #460 abort — on ruby 3.4.13,
+  # 8 Ractors x 100 rounds of compile/build/walk/free with a GC between
+  # rounds dies at <internal:gc> with "[BUG] FL_FINALIZE flag is set,
+  # but finalizers are not found". Both now own a plain FFI::Pointer and
+  # register their backstop through Yeptris.define_gc_finalizer (the
+  # main Ractor only); a child-Ractor handle is caller-owned, so #free
+  # is required — and the new JSON::Descriptor#free completes that
+  # surface. The pin builds, walks and releases BOTH handles inside 4
+  # parallel Ractors x 25 rounds = x100, every answer equal to the
+  # main-Ractor one, and every handle released when the round ends.
+  it "builds and frees both plan handles inside parallel Ractors (the #466 pin, x100)" do
+    expected = Ractor466Faces.handle_capture
+    expect(expected[0]).to eq(2)                                # the compiled columns
+    expect(expected[1]).to eq([{ "id" => 1, "name" => "one" }, { "id" => 2, "name" => "two" }])
+    expect(expected[2]).to eq([1, 2])                           # the handle is reusable
+    expect(expected[3]).to eq(expected[1])                      # the YAML leg agrees
+    expect(expected[4..6]).to eq([true, true, true])             # every handle released
+
+    rs = 4.times.map do
+      Ractor.new do
+        last = nil
+        25.times { last = Ractor466Faces.handle_capture }
+        last
+      end
+    end
+    results = rs.map { |r| take_bounded(r) }.compact
+    expect(results).to all(eq(expected))
+  end
+
+  # The main-Ractor half of the same contract — the half the fix must
+  # not break: a handle built on the main Ractor STILL frees itself at
+  # GC when #free is never called, #free releases eagerly, and neither
+  # path double-frees. A compiled plan is a few dozen bytes, so the pin
+  # asserts the behavior (freed?, and 100 handles left to GC) rather
+  # than a byte delta — a double free is a SIGABRT, the loudest
+  # assertion there is.
+  it "keeps the main-Ractor backstop and frees eagerly (#466)" do
+    plan = Yeptris::Plan.compile(Ractor466Faces::PLAN_SPEC)
+    expect(plan.freed?).to be(false)
+    expect(plan.column_count).to eq(2)
+    plan.free
+    expect(plan.freed?).to be(true)
+    expect { plan.free }.not_to raise_error # idempotent
+
+    desc = Yeptris::JSON::Descriptor.build(
+      kind: :seq, children: [{ name: "id", kind: :int }, { name: "name", kind: :str }]
+    )
+    expect(desc.column_count).to eq(2)
+    expect(desc.walk(Ractor466Faces::JSON_SRC).to_a)
+      .to eq([{ "id" => 1, "name" => "one" }, { "id" => 2, "name" => "two" }])
+    expect(desc.freed?).to be(false)
+    desc.free
+    expect(desc.freed?).to be(true)
+    expect { desc.free }.not_to raise_error # idempotent
+    GC.start
+
+    # left to GC: the main-Ractor backstop frees these (no #free call)
+    50.times do
+      Yeptris::Plan.compile(Ractor466Faces::PLAN_SPEC)
+      Yeptris::YAML::Descriptor.build(
+        kind: :seq, children: [{ name: "id", kind: :int }]
+      )
+    end
+    GC.start
   end
 end
