@@ -2,6 +2,7 @@
 
 require "spec_helper"
 require "open3"
+require "timeout"
 
 # The #466 Ractor boundary contract, pinned on every boot: the two
 # handle classes that were FFI::AutoPointers (Yeptris::Plan::Plan and
@@ -67,12 +68,11 @@ RSpec.describe "Ractor boundary (#466)" do
       [plan, json_desc, yaml_desc].each(&:free)
       ::GC.start
 
-      # the only main-Ractor define this phase makes is the YAML walk's
-      # own Document (its backstop is main-Ractor-only too, #460); any
-      # Plan/Handle entry here means a child's handle reached the table
-      # — the tripwire above is the louder half of the same assertion.
+      # the only main-Ractor define the walks make is the YAML leg's own
+      # Document (its backstop is main-Ractor-only too, #460); a Plan or
+      # Handle here would mean the walk path re-registers a handle.
       leaked = $defines.reject { |n| n == "Yeptris::Document" }
-      raise "the children registered a finalizer: #{$defines.inspect}" unless leaked.empty?
+      raise "a handle backstop was registered during the walks: #{$defines.inspect}" unless leaked.empty?
       puts "MAIN-CENSUS OK #{classes.sort.join(',')}"
       $defines.clear # nothing may reach the table while the children run
 
@@ -134,7 +134,17 @@ RSpec.describe "Ractor boundary (#466)" do
     lib_path = ENV["YEPTRIS_LIB_PATH"] ||
                Dir[File.expand_path("../lib/yeptris/vendor/*/libyeptris.*", __dir__)].first
     env = { "YEPTRIS_LIB_PATH" => lib_path.to_s }
-    out, status = Open3.capture2e(env, RbConfig.ruby, "-I", lib, "-e", prog)
+    # Bound the child (the #264/#504 Ractor-wedge class): on windows an
+    # expiry is a LOUD skip, everywhere else a failure — the same rule
+    # spec/ractor_spec.rb applies to every take.
+    out, status =
+      begin
+        Timeout.timeout(120) { Open3.capture2e(env, RbConfig.ruby, "-I", lib, "-e", prog) }
+      rescue Timeout::Error
+        raise unless RUBY_PLATFORM =~ /mingw|mswin/
+
+        skip "the #466 census child wedged on #{RUBY_PLATFORM} (the #264/#504 class)"
+      end
     expect(out).not_to include("OFF-MAIN FINALIZER") # the tripwire never fired
     expect(status.success?).to be(true), out
     expect(out).to include("MAIN-CENSUS OK Handle,Handle,Plan")
