@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "spec_helper"
+require "open3"
 
 # The #466 Ractor boundary contract, pinned on every boot: the two
 # handle classes that were FFI::AutoPointers (Yeptris::Plan::Plan and
@@ -66,9 +67,40 @@ RSpec.describe "Ractor boundary (#466)" do
       [plan, json_desc, yaml_desc].each(&:free)
       ::GC.start
 
+      # the only main-Ractor define this phase makes is the YAML walk's
+      # own Document (its backstop is main-Ractor-only too, #460); any
+      # Plan/Handle entry here means a child's handle reached the table
+      # — the tripwire above is the louder half of the same assertion.
+      leaked = $defines.reject { |n| n == "Yeptris::Document" }
+      raise "the children registered a finalizer: #{$defines.inspect}" unless leaked.empty?
+      puts "MAIN-CENSUS OK #{classes.sort.join(',')}"
+      $defines.clear # nothing may reach the table while the children run
+
       # 2. the child-Ractor half: both handles built, walked and
       #    released INSIDE 4 parallel Ractors x 25 rounds, with a GC
       #    between rounds. An off-main define raises inside the Ractor.
+      #    The gate matches spec/ractor_spec.rb: the 3.0 VM aborts the
+      #    process on Ractor use, and some ffi platform variants cannot
+      #    run FFI inside a Ractor at all — both skip LOUDLY (the marker
+      #    is asserted below), never silently.
+      gate = nil
+      if Gem::Version.new(RUBY_VERSION) < Gem::Version.new("3.1.0")
+        gate = "ruby #{RUBY_VERSION}: the 3.0 VM aborts on Ractor use"
+      else
+        begin
+          probe = ::Ractor.new { Yeptris::FFI.yeptris_version.to_s }
+          answer = probe.respond_to?(:value) ? probe.value : probe.take
+          gate = "the ffi probe answered #{answer.inspect}" unless answer == Yeptris::FFI.yeptris_version.to_s
+        rescue StandardError => e
+          gate = "the ffi Ractor probe failed: #{e.class}: #{e.message}"
+        end
+      end
+
+      if gate
+        puts "RACTOR SKIPPED: #{gate}"
+        exit 0
+      end
+
       rs = 4.times.map do
         ::Ractor.new(spec, leaves, json, yaml) do |sp, lv, j, y|
           last = nil
@@ -95,19 +127,20 @@ RSpec.describe "Ractor boundary (#466)" do
         [{ "id" => 1, "name" => "one" }, { "id" => 2, "name" => "two" }],
         true, true, true
       ]
-      # the only main-Ractor define this phase makes is the YAML walk's
-      # own Document (its backstop is main-Ractor-only too, #460); any
-      # Plan/Handle entry here means a child's handle reached the table
-      # — the tripwire above is the louder half of the same assertion.
-      leaked = $defines.reject { |n| n == "Yeptris::Document" }
-      raise "the children registered a finalizer: #{$defines.inspect}" unless leaked.empty?
-      puts "OK #{classes.sort.join(',')}"
+      raise "a child's handle reached the finalizer table: #{$defines.inspect}" unless $defines.empty?
+      puts "RACTOR OK"
     RUBY
     lib = File.expand_path("../lib", __dir__)
     lib_path = ENV["YEPTRIS_LIB_PATH"] ||
                Dir[File.expand_path("../lib/yeptris/vendor/*/libyeptris.*", __dir__)].first
     env = { "YEPTRIS_LIB_PATH" => lib_path.to_s }
-    expect(system(env, RbConfig.ruby, "-I", lib, "-e", prog)).to be(true)
+    out, status = Open3.capture2e(env, RbConfig.ruby, "-I", lib, "-e", prog)
+    expect(out).not_to include("OFF-MAIN FINALIZER") # the tripwire never fired
+    expect(status.success?).to be(true), out
+    expect(out).to include("MAIN-CENSUS OK Handle,Handle,Plan")
+    # the Ractor half reports its own outcome: it ran, or it skipped for
+    # one of the two known causes (3.0 VM, ffi variant) — never silently
+    expect(out).to match(/RACTOR OK|RACTOR SKIPPED: (ruby 3\.0|the ffi )/)
   end
 
   # The law's static half: no handle the gem owns is an
