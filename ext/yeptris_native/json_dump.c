@@ -30,6 +30,7 @@
 #include <math.h>
 #include <string.h>
 #include <stdlib.h>
+#include "json_swar.h" /* the 8-byte escape filter, shared with the materializer */
 
 #ifndef YEP_NO_D2S_JSON
 #include <emit/float/api.h> /* yep_d2s_json */
@@ -52,7 +53,18 @@
 enum { YEP_JB_OK = 0, YEP_JB_UNSUPPORTED = 1, YEP_JB_TOO_DEEP = 2, YEP_JB_NO_MEMORY = 3,
        YEP_JB_BAD_ENCODING = 4 };
 
+/* Where the document is written: the first YEP_JB_STACK bytes on the C
+ * stack — a small document never allocates a buffer — and past that the
+ * RESULT String's own buffer, grown x4. The malloc'd block this replaces
+ * was copied at every doubling and once more into the result (a tenth of
+ * the medium lane each), and its free paged the kernel back (another
+ * sixth); a String is the collector's to reclaim if an exception unwinds
+ * the walk, so there is nothing for an ensure to release. */
+#define YEP_JB_STACK 1024
+
 typedef struct {
+    char sbuf[YEP_JB_STACK];
+    VALUE out;        /* Qnil while the document fits sbuf; then the buffer — the result itself */
     char* ptr;
     size_t len;
     size_t capa;
@@ -66,30 +78,72 @@ typedef struct {
 
 static void jb_value(jb* b, VALUE v);
 
-static int jb_reserve(jb* b, size_t extra) {
-    size_t need = b->len + extra;
-    if (need <= b->capa) {
+static JR_NOINLINE int jb_grow(jb* b, size_t need) {
+    if (b->out == Qnil) {
+        size_t capa = 4096;
+        while (capa < need) {
+            capa *= 4;
+        }
+        b->out = rb_utf8_str_new(0, 0);
+        rb_str_resize(b->out, (long)capa); /* raises NoMemoryError when the room is not there */
+        char* np = RSTRING_PTR(b->out);
+        memcpy(np, b->sbuf, b->len);
+        b->ptr = np;
+        b->capa = capa; /* the String's length IS capa until the final set_len */
         return 1;
     }
-    size_t capa = b->capa ? b->capa : 256;
-    while (capa < need) {
-        capa *= 2;
+    size_t capa = b->capa * 4;
+    if (capa < need) {
+        capa = need;
     }
-    char* p = realloc(b->ptr, capa);
-    if (p == NULL) {
+    if (capa > (size_t)LONG_MAX) {
         b->err = YEP_JB_NO_MEMORY;
         return 0;
     }
-    b->ptr = p;
+    rb_str_resize(b->out, (long)capa);
+    b->ptr = RSTRING_PTR(b->out); /* the buffer can have moved */
     b->capa = capa;
     return 1;
 }
 
-/* Bytes known to fit the reserved capacity. */
-#define JB_PUT(b, s, n)                                  \
-    do {                                                 \
-        memcpy((b)->ptr + (b)->len, (s), (size_t)(n));   \
-        (b)->len += (size_t)(n);                         \
+static JR_INLINE int jb_reserve(jb* b, size_t extra) {
+    size_t need = b->len + extra;
+    if (JR_UNLIKELY(need > b->capa)) {
+        return jb_grow(b, need);
+    }
+    return 1;
+}
+
+/* Bytes known to fit the reserved capacity. A run of up to 16 bytes is
+ * two overlapping loads and stores: a library memcpy for a short
+ * payload was a call per string (the materializer's tag-load lesson,
+ * again — most JSON strings are shorter than its prologue is worth). */
+static JR_INLINE void jb_put_run(char* d, const char* s, long n) {
+    if (n > 16) {
+        memcpy(d, s, (size_t)n);
+    } else if (n >= 8) {
+        uint64_t a, z;
+        memcpy(&a, s, 8);
+        memcpy(&z, s + n - 8, 8);
+        memcpy(d, &a, 8);
+        memcpy(d + n - 8, &z, 8);
+    } else if (n >= 4) {
+        uint32_t a, z;
+        memcpy(&a, s, 4);
+        memcpy(&z, s + n - 4, 4);
+        memcpy(d, &a, 4);
+        memcpy(d + n - 4, &z, 4);
+    } else {
+        for (long k = 0; k < n; k++) {
+            d[k] = s[k];
+        }
+    }
+}
+
+#define JB_PUT(b, s, n)                                    \
+    do {                                                   \
+        jb_put_run((b)->ptr + (b)->len, (s), (long)(n));   \
+        (b)->len += (size_t)(n);                           \
     } while (0)
 
 #define JB_PUT_CHECK(b, s, n)                            \
@@ -192,6 +246,20 @@ static void jb_string(jb* b, VALUE s) {
     b->ptr[b->len++] = '"';
     long i = 0, start = 0;
     while (i < n) {
+        /* the same 8-byte filter the materializer's string scan runs:
+         * an escape-free stretch skips eight bytes per iteration, and a
+         * flagged byte is judged by the table below (the filter's false
+         * positives land there and advance by one) */
+        if (n - i >= 8) {
+            uint64_t w;
+            memcpy(&w, p + i, 8);
+            uint64_t m = YEP_STR_MASK(w);
+            if (m == 0) {
+                i += 8;
+                continue;
+            }
+            i += (long)YEP_LANE(m);
+        }
         unsigned char c = (unsigned char)p[i];
         if (!yep_jb_esc[c]) {
             i++;
@@ -381,8 +449,25 @@ static void jb_value(jb* b, VALUE v) {
     if (b->err) {
         return;
     }
+    /* the dispatch in the order a record-shaped tree holds its values:
+     * strings, then integers, then the containers — a container used to
+     * sit behind six compares */
     if (RB_TYPE_P(v, T_STRING)) {
         jb_string(b, v);
+        return;
+    }
+    if (RB_INTEGER_TYPE_P(v)) {
+        jb_int(b, v);
+        return;
+    }
+    if (RB_TYPE_P(v, T_HASH) || RB_TYPE_P(v, T_ARRAY)) {
+        if (b->depth >= YEP_JB_MAX_DEPTH) {
+            b->err = YEP_JB_TOO_DEEP;
+            return;
+        }
+        b->depth++;
+        jb_container_value(b, v);
+        b->depth--;
         return;
     }
     if (v == Qnil) {
@@ -397,26 +482,12 @@ static void jb_value(jb* b, VALUE v) {
         JB_PUT_CHECK(b, "false", 5);
         return;
     }
-    if (RB_INTEGER_TYPE_P(v)) {
-        jb_int(b, v);
-        return;
-    }
     if (RB_FLOAT_TYPE_P(v)) {
         jb_float(b, v);
         return;
     }
     if (RB_SYMBOL_P(v)) {
         jb_string(b, rb_sym2str(v));
-        return;
-    }
-    if (RB_TYPE_P(v, T_HASH) || RB_TYPE_P(v, T_ARRAY)) {
-        if (b->depth >= YEP_JB_MAX_DEPTH) {
-            b->err = YEP_JB_TOO_DEEP;
-            return;
-        }
-        b->depth++;
-        jb_container_value(b, v);
-        b->depth--;
         return;
     }
     /* Date / Time: iso8601, double-quoted (the place_obj contract).
@@ -444,27 +515,27 @@ static VALUE yep_jb_dump_body(VALUE arg) {
     return Qnil;
 }
 
-static VALUE yep_jb_dump_ensure(VALUE arg) {
-    jb* b = (jb*)arg;
-    if (b->err || b->ptr == NULL) {
-        free(b->ptr);
-        b->ptr = NULL;
-    }
-    return Qnil;
-}
-
 VALUE yep_rb_dump_json(VALUE obj) {
     jb b;
-    memset(&b, 0, sizeof(b));
+    b.out = Qnil;
+    b.ptr = b.sbuf;
+    b.len = 0;
+    b.capa = sizeof(b.sbuf);
     b.root = obj;
+    b.depth = 0;
+    b.err = YEP_JB_OK;
+    b.err_cls = Qnil;
+    b.err_enc = Qnil;
+    b.err_reason = Qnil;
     if (yep_jb_iso8601 == 0) {
         yep_jb_iso8601 = rb_intern("iso8601");
         yep_jb_message = rb_intern("message");
         yep_jb_init_encodings(); /* once per process: the per-string check is a bare compare */
     }
-    /* rb_ensure: an exception inside the walk (Date#iso8601 without
-     * `time` loaded, a key whose to_s raises) must not leak the buffer */
-    rb_ensure(yep_jb_dump_body, (VALUE)&b, yep_jb_dump_ensure, (VALUE)&b);
+    /* no ensure: the only resource is the result String's own buffer,
+     * which the collector reclaims if an exception unwinds the walk
+     * (Date#iso8601 without `time` loaded, a key whose to_s raises) */
+    yep_jb_dump_body((VALUE)&b);
     if (b.err == YEP_JB_NO_MEMORY) {
         rb_raise(rb_eNoMemError, "yeptris native json dump");
     }
@@ -488,7 +559,16 @@ VALUE yep_rb_dump_json(VALUE obj) {
                  " (JSON.dump writes UTF-8; encode the string to UTF-8 first)",
                  b.err_enc, b.err_reason);
     }
-    VALUE s = rb_utf8_str_new(b.ptr == NULL ? "" : b.ptr, b.ptr == NULL ? 0 : (long)b.len);
-    free(b.ptr);
-    return s;
+    if (b.out == Qnil) {
+        /* the document fit the stack prologue: the result is its exact
+         * copy (an embedded String for the small documents) */
+        return rb_utf8_str_new(b.ptr, (long)b.len);
+    }
+    rb_str_set_len(b.out, (long)b.len);
+    if (b.capa - b.len > 65536 && b.capa > b.len + b.len / 4) {
+        /* the x4 growth overshot a large document: give the excess back
+         * (an in-place shrink; never a copy of the document) */
+        rb_str_resize(b.out, (long)b.len);
+    }
+    return b.out;
 }

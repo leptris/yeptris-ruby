@@ -86,14 +86,40 @@ interleave, N=200; prefix-hashed token cache):
   macos  (arm64)    mean 0.759x  vs JSON.parse, 169/200 head-to-head
 ....
 
+The walk itself is *stack-built* (yeptris-ruby#473): one non-recursive
+pass stages every value and builds each container post-order at its
+exact member count (`rb_ary_new_from_values`; `rb_hash_new_capa` + one
+`rb_hash_bulk_insert`); keys are fstrings behind a per-parse
+open-addressed cache (a hit is two integer compares); values are fresh
+Strings, exactly `JSON.parse`'s shape (short repeated values are no
+longer shared and frozen — a cache over them measured a loss). Against
+json 2.18.0 on the bindings audit's three record-shaped fixtures (142 B
+/ 185 KB / 2.3 MB; process CPU time, interleaved medians of 21 rounds,
+ruby 4.0.7 / darwin arm64; #473 carries every table — solo-process,
+steady-loop and the no-native fallback route included):
+....
+              small     medium    large
+  JSON.load   0.92x     1.06x     1.04x    (0.6.110.0: 0.56 / 0.68 / 0.55)
+  JSON.dump   1.10x     1.14x     1.24x    (0.6.110.0: 0.81 / 0.98 / 1.02)
+....
+The 142-byte load is the one cell under 1.0x: what remains of it is
+the Ruby-to-C call itself, about 65 ns of a 0.9 µs load, where
+`JSON.parse` spends as much inside its own wrapper.
+
 The parse-window GC strategy is per-arch and runtime-switchable:
-`Yeptris::Native.gc_mode` / `YEPTRIS_NATIVE_GC` = `:none`
-(steady-state: +0 heap pages, the stdlib's own GC cadence — the
-default on arm64) or `:disable` (no GC during the parse — the
-default on x86_64, faster where pages are free). On a LOADED x86_64
-box prefer `:none`: `:disable` grows ~478 heap pages per 50 parses,
-and page growth under contention is exactly the loaded-box
-regression. `:start` (in-window collection) measured 8x — dead.
+`Yeptris::Native.gc_mode` / `YEPTRIS_NATIVE_GC` = `:none` (the
+stdlib's own GC cadence, +0 heap pages — the default on arm64),
+`:adaptive` (no GC during the parse; the objects the paused windows
+built accumulate as a debt, and past 128k the next window starts with
+one minor GC, so the heap stays bounded by one window plus the debt —
+the default on x86_64, whose CI referee rows carry its evidence),
+`:disable` (the bare pause) or `:start`. In a parse loop `:adaptive`
+is the fastest on every size — a minor GC fired mid-parse marks the
+whole tree built so far, a fifth of the large fixture's parse — and
+the bare `:disable` never collects at all (1.6 GB over 200 parses of
+the 2.3 MB fixture). On a LOADED box prefer `:none`: a pause's page
+growth is exactly the loaded-box regression. `:start` (in-window
+collection) measured 8x — dead.
 2. **Record-drain fallback** (always available): the strict-JSON
    validator gates, then the value records convert without the Psych
    quirk table — exact parity with engine 1, spec-pinned.
@@ -104,8 +130,11 @@ materializer loaded, ONE C walk of the host tree writes
 the engine's own printer (compiled into the bundle), strings escaped
 with the engine writer's minimal set, `Date`/`Time` as iso8601,
 `NaN`/`Infinity` as the quoted words — and the caller receives ONE
-String (2.05 ms -> 0.35 ms on the 1000-record users document, ruby
-4.0.7 / darwin arm64, vs `JSON.generate` 0.28 ms). Without it the
+String, written straight into the result String's own buffer behind a
+1 KB stack prologue (a small document allocates nothing but its
+result; yeptris-ruby#473): 0.29 ms on the 185 KB users document, ruby
+4.0.7 / darwin arm64, vs `JSON.generate` 0.33 ms — 1.10x to 1.24x
+across the audit's three fixtures. Without it the
 marshal route (`Marshal.dump` bytes -> `yeptris_json_from_marshal`)
 carries the dump; `pretty:` always rides the per-node builder.
 Byte parity with the FFI routes is spec-pinned

@@ -44,6 +44,24 @@ module Yeptris
     # rather than flagging the data (relaton/relaton#413, the ask in
     # yeptris-ruby#335). Default stays the json-gem-parity strictness.
     def load(source, allow_duplicate_key: false)
+      # The native face takes the String itself, so a String source pays
+      # nothing for the input coercion or the strictness computation
+      # below — on the 142-byte lane that pair was a sixth of the whole
+      # load (yeptris-ruby#473). The native module is still probed per
+      # call, by the call itself: `defined?(::Yeptris::Native)` cost 45 ns
+      # a call, and specs force the FFI routes by removing the const
+      # (json_parity_spec).
+      if String === source
+        begin
+          return ::Yeptris::Native.load_json(source, !allow_duplicate_key && STRICT_DUPLICATE_KEYS)
+        rescue ::Yeptris::ParseError => e
+          raise ParseError, e.message
+        rescue NameError => e
+          # only the module's own absence falls through to the ladder
+          # below; every other NameError stays the caller's
+          raise if e.name != :Native
+        end
+      end
       strict = STRICT_DUPLICATE_KEYS && !allow_duplicate_key
       source = ::Yeptris.read_input(source)
       source = source.to_s
@@ -441,13 +459,23 @@ module Yeptris
     # the probe: the leptris bridge's copy of the ext may define
     # Yeptris::Native first WITHOUT the face (the #336 co-init law),
     # and a tree without the printer builds with YEP_NO_D2S_JSON. The
-    # module is re-checked per call (the load path's own idiom): specs
-    # force the FFI routes by removing the const (json_parity_spec).
+    # module is still probed per call — by the call itself: specs force
+    # the FFI routes by removing the const (json_native_dump_spec), and
+    # `defined?` cost 45 ns a call, a third of the wrapper's whole
+    # overhead on the 142-byte lane (yeptris-ruby#473).
     NATIVE_DUMP = (::Yeptris::Native.const_defined?(:DUMP_JSON, false) rescue false)
 
     def dump(obj, pretty: false, indent: "  ")
       unless pretty
-        return ::Yeptris::Native.dump_json(obj) if NATIVE_DUMP && defined?(::Yeptris::Native)
+        if NATIVE_DUMP
+          begin
+            return ::Yeptris::Native.dump_json(obj)
+          rescue NameError => e
+            # only the module's own absence falls through to the routes
+            # below; every other NameError stays the caller's
+            raise if e.name != :Native
+          end
+        end
 
         # yeptris-ruby#322: the marshal route — Marshal.dump walks the
         # host tree IN C (3.3 ms vs place_obj's 12.3 ms on the 200 KB
@@ -458,6 +486,16 @@ module Yeptris
         r = marshal_json_dump(obj)
         return r unless r.nil?
       end
+      # The per-node builder lives in its own method: its `ensure` frame
+      # (the document handle's release) was paid by every native dump
+      # too — with the keyword defaults, a third of the wrapper's whole
+      # overhead on the 142-byte lane (yeptris-ruby#473).
+      dump_tree(obj, pretty, indent)
+    end
+
+    # The per-node builder route: pretty output, engines without the
+    # compact faces, and marshal-undumpable hosts.
+    def dump_tree(obj, pretty, indent)
       parts = String.new(encoding: Encoding::BINARY,
                          capacity: 12 * 16) # 12-byte entries, appended in place
       blob = String.new(encoding: Encoding::BINARY)
@@ -492,6 +530,7 @@ module Yeptris
     ensure
       doc&.free
     end
+    private_class_method :dump_tree
 
     # yeptris-ruby#322: Marshal.dump bytes -> JSON text in ONE C call
     # (yeptris_json_from_marshal, engine 0.6.45+). Returns nil when
