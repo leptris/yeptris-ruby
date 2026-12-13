@@ -230,7 +230,8 @@ static const YeptrisVisitVTable k_vt = {
 };
 
 /* fused JSON→Ruby (json_ruby.c) — no vtable, beats JSON.parse */
-VALUE yep_rb_parse_json(const char* p, size_t len, int strict_dup);
+VALUE yep_rb_parse_json(VALUE input, int strict_dup);
+void yep_rb_init_json(void); /* the GC window's one-time state (main thread) */
 VALUE yep_rb_cbor_load(const char* p, size_t len, int strict);
 /* fused Ruby→JSON (json_dump.c, yeptris-ruby#445) — the dump mirror */
 VALUE yep_rb_dump_json(VALUE obj);
@@ -299,9 +300,13 @@ static VALUE native_cbor_load(int argc, VALUE* argv, VALUE self) {
 static VALUE native_load_json(int argc, VALUE* argv, VALUE self) {
     (void)self;
     VALUE input, strict;
-    rb_scan_args(argc, argv, "11", &input, &strict);
-    StringValue(input);
-    return yep_rb_parse_json(RSTRING_PTR(input), (size_t)RSTRING_LEN(input), RTEST(strict));
+    if (argc == 2) { /* the binding's own call: skip the argument scan */
+        input = argv[0];
+        strict = argv[1];
+    } else {
+        rb_scan_args(argc, argv, "11", &input, &strict);
+    }
+    return yep_rb_parse_json(input, RTEST(strict));
 }
 
 static VALUE native_load(VALUE self, VALUE input, VALUE schema) {
@@ -394,6 +399,7 @@ static VALUE native_gc_mode(VALUE self) {
     switch (yep_rb_gc_mode()) {
     case 1: return ID2SYM(rb_intern("none"));
     case 2: return ID2SYM(rb_intern("start"));
+    case 3: return ID2SYM(rb_intern("adaptive"));
     default: return ID2SYM(rb_intern("disable"));
     }
 }
@@ -458,7 +464,8 @@ static VALUE native_gc_mode_set(VALUE self, VALUE mode) {
     if (id == rb_intern("disable")) yep_rb_set_gc_mode(0);
     else if (id == rb_intern("none")) yep_rb_set_gc_mode(1);
     else if (id == rb_intern("start")) yep_rb_set_gc_mode(2);
-    else rb_raise(rb_eArgError, "gc_mode must be :disable, :none, or :start");
+    else if (id == rb_intern("adaptive")) yep_rb_set_gc_mode(3);
+    else rb_raise(rb_eArgError, "gc_mode must be :disable, :none, :start, or :adaptive");
     return mode;
 }
 
@@ -474,7 +481,7 @@ static VALUE native_gc_mode_set(VALUE self, VALUE mode) {
 static VALUE native_self_check_body(VALUE unused) {
     /* JSON: {"a"=>[1, 2.5, "x", true, nil]} */
     const char* json = "{\"a\":[1,2.5,\"x\",true,null]}";
-    VALUE j = yep_rb_parse_json(json, strlen(json), 0);
+    VALUE j = yep_rb_parse_json(rb_utf8_str_new(json, strlen(json)), 0);
     if (j == Qundef || !RB_TYPE_P(j, T_HASH)) return Qfalse;
     VALUE a = rb_hash_lookup(j, rb_str_new_cstr("a"));
     if (!RB_TYPE_P(a, T_ARRAY) || RARRAY_LEN(a) != 5) return Qfalse;
@@ -505,7 +512,7 @@ static VALUE native_self_check_body(VALUE unused) {
         return Qfalse;
     }
     /* the round trip: the load face reads the dump face's bytes back */
-    VALUE back = yep_rb_parse_json(RSTRING_PTR(d), (size_t)RSTRING_LEN(d), 0);
+    VALUE back = yep_rb_parse_json(d, 0);
     if (!RB_TYPE_P(back, T_STRING) || memcmp(RSTRING_PTR(back), in, sizeof(in)) != 0) return Qfalse;
 #endif
     return Qtrue;
@@ -541,6 +548,7 @@ RUBY_FUNC_EXPORTED void Init_native_4_0(void);
 RUBY_FUNC_EXPORTED void Init_native_4_1(void);
 RUBY_FUNC_EXPORTED void Init_native(void) {
     utf8_enc = rb_utf8_encoding();
+    yep_rb_init_json();
     native_self_check();
     VALUE mYep = rb_define_module("Yeptris");
     VALUE mNat = rb_define_module_under(mYep, "Native");
@@ -595,6 +603,7 @@ RUBY_FUNC_EXPORTED void Init_native(void) {
     if (env != NULL && strcmp(env, "none") == 0) yep_rb_set_gc_mode(1);
     else if (env != NULL && strcmp(env, "start") == 0) yep_rb_set_gc_mode(2);
     else if (env != NULL && strcmp(env, "disable") == 0) yep_rb_set_gc_mode(0);
+    else if (env != NULL && strcmp(env, "adaptive") == 0) yep_rb_set_gc_mode(3);
     const char* ins = getenv("YEPTRIS_NATIVE_INSERT");
     if (ins != NULL && strcmp(ins, "aset") == 0) yep_rb_set_ins_mode(1);
     const char* cache = getenv("YEPTRIS_NATIVE_CACHE");

@@ -226,6 +226,18 @@ jobs:
             ins_mode: bulk
             shape_mode: natural
             gated: false
+          # adaptive (yeptris-ruby#473): the pause with the heap bounded —
+          # the x86_64 default as of #473; evidence rows on both platforms
+          - os: ubuntu-latest
+            ruby: "3.4"
+            gc_mode: adaptive
+            ins_mode: bulk
+            gated: false
+          - os: macos-latest
+            ruby: "3.4"
+            gc_mode: adaptive
+            ins_mode: bulk
+            gated: false
     steps:
       - name: Checkout binding
         uses: actions/checkout@v4
