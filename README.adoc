@@ -109,17 +109,19 @@ the Ruby-to-C call itself, about 65 ns of a 0.9 µs load, where
 The parse-window GC strategy is per-arch and runtime-switchable:
 `Yeptris::Native.gc_mode` / `YEPTRIS_NATIVE_GC` = `:none` (the
 stdlib's own GC cadence, +0 heap pages — the default on arm64),
-`:adaptive` (no GC during the parse; the objects the paused windows
-built accumulate as a debt, and past 128k the next window starts with
-one minor GC, so the heap stays bounded by one window plus the debt —
-the default on x86_64, whose CI referee rows carry its evidence),
-`:disable` (the bare pause) or `:start`. In a parse loop `:adaptive`
-is the fastest on every size — a minor GC fired mid-parse marks the
-whole tree built so far, a fifth of the large fixture's parse — and
-the bare `:disable` never collects at all (1.6 GB over 200 parses of
-the 2.3 MB fixture). On a LOADED box prefer `:none`: a pause's page
-growth is exactly the loaded-box regression. `:start` (in-window
-collection) measured 8x — dead.
+`:disable` (the bare pause — the default on x86_64), `:adaptive`
+(the pause with the heap bounded, opt-in: the objects the paused
+windows built accumulate as a debt, and past 128k the next window
+starts with one minor GC) or `:start`. A bare `:disable` pause never
+collects in a parse loop (1.6 GB over 200 parses of the 2.3 MB
+fixture) — `:adaptive` is the same pause without that growth, and in
+CPU time it is the fastest of the three in a loop on every size (a
+minor GC fired mid-parse marks the whole tree built so far, a fifth of
+the large fixture's parse); its window-edge collections are billed to
+the timed call, though, so the wall-clock referee reads it behind
+`:disable` on ubuntu (0.96x against 0.71x, #477). On a LOADED box
+prefer `:none`: a pause's page growth is exactly the loaded-box
+regression. `:start` (in-window collection) measured 8x — dead.
 2. **Record-drain fallback** (always available): the strict-JSON
    validator gates, then the value records convert without the Psych
    quirk table — exact parity with engine 1, spec-pinned.

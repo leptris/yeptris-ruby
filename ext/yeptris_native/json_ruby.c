@@ -773,19 +773,23 @@ enum { YEP_GC_DISABLE = 0, YEP_GC_NONE = 1, YEP_GC_START = 2, YEP_GC_ADAPTIVE = 
 /* Default per arch (TODO.restructure/35, two CI rounds of evidence):
  * - aarch64/darwin: NONE — +0 heap pages, the stdlib's own GC cadence
  *   (0.745x mean, h2h 91% on mac runners; disable was 0.899x/48%).
- * - x86_64: the pause — fresh CI VMs have free pages and cheaper page
- *   faults than minor GCs (0.911-0.922x vs none's 1.06-1.20x) — now
- *   carried by ADAPTIVE (yeptris-ruby#473): the same pause, with the
- *   heap bounded. A plain DISABLE pause never collects in a parse loop
- *   (the collector cannot run inside the window and nothing else
- *   allocates): measured on the 2.3 MB fixture, 1.6 GB in 200 parses.
+ * - x86_64: DISABLE — fresh CI VMs have free pages and cheaper page
+ *   faults than minor GCs (0.911-0.922x vs none's 1.06-1.20x).
+ * ADAPTIVE is opt-in on both (yeptris-ruby#473): the same pause with
+ * the heap bounded, which a plain DISABLE pause is not — the collector
+ * cannot run inside the window and nothing else allocates, so a parse
+ * loop never collects (measured on the 2.3 MB fixture, 1.6 GB in 200
+ * parses). It stays opt-in because its window-edge collections are
+ * billed to the timed call: on the ubuntu referee it reads 0.964x mean
+ * against DISABLE's 0.706x (same run, #477), so it is the choice for a
+ * long-lived process that parses in a loop, not the faster one.
  * The mechanism cuts both ways under load: a pause's page growth is
  * exactly what a LOADED box punishes — set YEPTRIS_NATIVE_GC=none there
  * (documented in README). */
 #if defined(__aarch64__) || defined(__arm__) || defined(__ARMEL__) || defined(_M_ARM64)
 #define YEP_GC_DEFAULT YEP_GC_NONE
 #else
-#define YEP_GC_DEFAULT YEP_GC_ADAPTIVE
+#define YEP_GC_DEFAULT YEP_GC_DISABLE
 #endif
 static int yep_gc_mode = YEP_GC_DEFAULT;
 
