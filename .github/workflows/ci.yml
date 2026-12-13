@@ -226,8 +226,8 @@ jobs:
             ins_mode: bulk
             shape_mode: natural
             gated: false
-          # adaptive (yeptris-ruby#473): the pause with the heap bounded —
-          # the x86_64 default as of #473; evidence rows on both platforms
+          # adaptive (yeptris-ruby#473): the pause with the heap bounded,
+          # opt-in — evidence rows on both platforms
           - os: ubuntu-latest
             ruby: "3.4"
             gc_mode: adaptive
