@@ -96,6 +96,35 @@ RSpec.describe "facade bulk dump lanes (#862)" do
       .to raise_error(::Yeptris::DumpError)
   end
 
+  # yeptris#1886 (engine 0.6.112): the builder validates UTF-8 at the
+  # system boundary, and a SYMBOL key carries its bytes straight into
+  # the entry blob (STYLE_PLAIN — no style chooser consult), the one
+  # dump input that reaches the gate: an ill-formed String value or key
+  # raises on the walk's own match? first (stdlib Psych answers the same
+  # way) and a BINARY string rides the !binary base64 branch. The status
+  # surfaces as the dedicated error on every lane, never "failed: 4".
+  it "answers EncodingError for bytes the builder's UTF-8 gate refuses, on every lane" do
+    key = "a\xFFb".b.to_sym
+    lanes = {
+      "the facade's bulk lane" => ->(g) { ::Yeptris::Psych.dump(g) },
+      "the visitor's #857 lane" => ->(g) { visitor_dump(g) },
+      "the neutral YAML face" => ->(g) { ::Yeptris::YAML.dump(g) },
+    }
+    lanes.each do |name, lane|
+      raised = nil
+      begin
+        lane.call({ key => 1 })
+      rescue StandardError => e
+        raised = e
+      end
+      expect(raised).to be_a(::Yeptris::EncodingError), name
+      # under DumpError: what the lanes raised before the engine gated
+      expect(raised).to be_a(::Yeptris::DumpError), name
+      expect(raised.message).to match(/ill-formed UTF-8 at byte \d+/), name
+      expect(raised.message).to include("encode the string to UTF-8 first"), name
+    end
+  end
+
   # The facade's bulk lane carries the chevron-key tag as the full
   # core URI — the engine's tag writer renders !!str from it; the
   # verbatim shorthand rides the URI escaper through the bulk build

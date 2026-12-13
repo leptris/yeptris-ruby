@@ -392,13 +392,28 @@ module Yeptris
     # and null stay plain), Symbols become their name.
     class DumpError < Error; end
 
+    # The engine's builder refused the bytes this face handed it
+    # (yeptris#1886, engine 0.6.112 — see ::Yeptris::EncodingError for
+    # the gate). Under DumpError: the routes that cross the builder
+    # (the per-node walk, and always behind pretty) leaked the status
+    # code as a bare DumpError before, so an existing rescue keeps
+    # working. The name shadows ::EncodingError — dump_text below
+    # rescues the CORE class, qualified.
+    class EncodingError < DumpError; end
+
     # yeptris-ruby#455 — the output is UTF-8, and a string's DECLARED
     # encoding is honored on every route (the native walk's rule in C,
     # dump_text here):
     # - UTF-8, US-ASCII and ASCII-8BIT are trusted: their bytes are
-    #   written as they are, unvalidated (the hot path pays one
+    #   written as they are, unvalidated here (the hot path pays one
     #   encoding compare; binary bytes pass through, the contract the
-    #   parity corpus pins).
+    #   parity corpus pins). THE BUILDER'S GATE STILL APPLIES: a route
+    #   that raises a document (per-node, pretty) hands those bytes to
+    #   yeptris_document_build, which refuses ill-formed UTF-8 with
+    #   ERROR_ENCODING (yeptris#1886) — surfaced as EncodingError at
+    #   `dump`'s build call. The byte-writing routes (the native C
+    #   walk, the marshal reader) build no document and keep the
+    #   pass-through.
     # - Any other encoding is text: ASCII-only bytes already are the
     #   text, the rest is transcoded to UTF-8.
     # - A transcode failure (a string broken in its own encoding, a
@@ -414,7 +429,7 @@ module Yeptris
       enc = text.encoding
       return text if TRUSTED_DUMP_ENCODINGS.include?(enc) || text.ascii_only?
       text.encode(Encoding::UTF_8)
-    rescue EncodingError => e
+    rescue ::EncodingError => e
       raise DumpError, "cannot dump a String in #{enc.name}: #{e.message} " \
                        "(JSON.dump writes UTF-8; encode the string to UTF-8 first)"
     end
@@ -451,6 +466,11 @@ module Yeptris
       doc = ::Yeptris::Document.create
       # FFI passes String args BY REFERENCE — no MemoryPointer copies
       rc = doc.build_entries(parts, parts.bytesize / 12, blob, blob.bytesize)
+      # yeptris#1886: the builder's UTF-8 gate — its reason carries a
+      # byte offset into the entry blob, so the locator names the string
+      if rc == ::Yeptris::FFI::ERROR_ENCODING
+        raise EncodingError, ::Yeptris.builder_encoding_message(ill_formed_string(obj))
+      end
       raise DumpError, "document_build failed: #{rc}" unless rc == ::Yeptris::FFI::OK
       out =
         if pretty
@@ -563,6 +583,43 @@ module Yeptris
       parts << (prefix + [off[0], text.bytesize].pack("VV"))
       blob << text
       off[0] += text.bytesize
+    end
+
+    # The failure path's locator (yeptris#1886): the engine's gate
+    # refuses BYTES and its reason carries an offset into the entry
+    # blob, which no caller can map back to a value. Walks the host tree
+    # in place_obj's own order — keys before values, containers before
+    # their contents — and answers the first string the builder refused,
+    # or nil when the walk finds none (the message then carries the
+    # engine's reason alone). Runs only AFTER the C gate refused: the
+    # hot path pays nothing, and the C call is never skipped.
+    def ill_formed_string(obj, seen = {})
+      case obj
+      when String
+        obj if ill_formed_utf8?(obj)
+      when Hash, Array
+        return nil if seen[obj.object_id]
+
+        seen[obj.object_id] = true
+        entries = obj.is_a?(Hash) ? obj.to_a : [nil].product(obj)
+        entries.each do |key, value|
+          hit = ill_formed_string(key, seen) || ill_formed_string(value, seen)
+          return hit if hit
+        end
+        nil
+      end
+    end
+
+    # The gate's own rule, as the builder judges it: the BYTES must be
+    # UTF-8 whatever the string's declared encoding (a BINARY string is
+    # valid Ruby — every byte sequence is — and is still refused when its
+    # bytes are not UTF-8). dump_text first: the walk hands the builder
+    # that string's bytes, so a text encoding it transcodes is never the
+    # offender (one it cannot transcode raised DumpError before the
+    # build, and this path is unreachable).
+    def ill_formed_utf8?(text)
+      bytes = dump_text(text)
+      !bytes.ascii_only? && !bytes.dup.force_encoding(Encoding::UTF_8).valid_encoding?
     end
 
     def place(docs, stack, key)

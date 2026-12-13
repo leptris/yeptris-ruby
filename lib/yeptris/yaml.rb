@@ -412,6 +412,13 @@ module Yeptris
         buf = ::FFI::MemoryPointer.from_string(parts.join)
         bblob = ::FFI::MemoryPointer.from_string(blob)
         rc = doc.build_entries(buf, parts.length, bblob, blob.bytesize)
+        # yeptris#1886: the builder's UTF-8 gate at the system boundary.
+        # Unreachable from today's walk — the style chooser's match?
+        # raises on ill-formed UTF-8 first (exactly what Psych answers)
+        # and a BINARY string rides the !binary base64 branch — but the
+        # status must never leak as a bare number (the Psych visitor
+        # hands its own @tree to this call too).
+        raise EncodingError, Yeptris.builder_encoding_message if rc == FFI::ERROR_ENCODING
         raise DumpError, "document_build failed: #{rc}" unless rc == FFI::OK
         rc
       end

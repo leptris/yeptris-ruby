@@ -28,6 +28,14 @@ require "json"
 # The trusted three passing through where JSON.generate raises
 # GeneratorError (a non-ASCII binary string, a broken UTF-8 string) is
 # the gem's documented divergence, pinned below.
+#
+# yeptris#1886 (engine 0.6.112) narrows that divergence to the routes
+# that WRITE bytes: the engine's builder now validates UTF-8 at the
+# system boundary, so a route that raises a document (the per-node
+# walk, and always behind pretty) answers EncodingError for bytes that
+# are not UTF-8 — the document is never built, so no unreadable stream
+# can leave the gem on those routes. The native walk and the marshal
+# reader build no document and keep the pass-through.
 RSpec.describe "Yeptris::JSON.dump string encodings (yeptris-ruby#455)" do
   def without_native
     had = ::Yeptris.const_defined?(:Native, false)
@@ -72,6 +80,16 @@ RSpec.describe "Yeptris::JSON.dump string encodings (yeptris-ruby#455)" do
     routes.reject { |name, _| name == "pretty" }
   end
 
+  # The routes that CROSS the engine's builder (yeptris#1886's UTF-8
+  # gate) and the routes that write bytes without building a document.
+  def builder_routes
+    @builder_routes ||= routes.slice("per-node", "pretty").freeze
+  end
+
+  def byte_routes
+    @byte_routes ||= routes.reject { |name, _| builder_routes.key?(name) }.freeze
+  end
+
   # label => [the string, the UTF-8 text it must come out as]
   TRANSCODED = {
     "UTF-16LE (the issue's repro)" => ["a".encode("UTF-16LE"), "a"],
@@ -93,8 +111,12 @@ RSpec.describe "Yeptris::JSON.dump string encodings (yeptris-ruby#455)" do
     "US-ASCII" => ["abc".encode("US-ASCII"), "abc"],
     "ASCII-8BIT, ASCII-only" => ["abc".b, "abc"],
     "ASCII-8BIT holding UTF-8 bytes" => ["é".b, "é"],
+  }.freeze
+
+  # label => [the string, its bytes as the BYTE-WRITING routes carry them]
+  ILL_FORMED = {
     "ASCII-8BIT holding bytes that are not UTF-8 (the corpus's pass-through)" => ["\xFF\xFE".b, "\xFF\xFE"],
-    "UTF-8, broken (the trusted encodings are never validated)" => [(+"abc\xFFdef").force_encoding("UTF-8"), "abc\xFFdef"],
+    "UTF-8, broken (never validated on the walk)" => [(+"abc\xFFdef").force_encoding("UTF-8"), "abc\xFFdef"],
     "US-ASCII, broken (same)" => [(+"\xE9").force_encoding("US-ASCII"), "\xE9"],
   }.freeze
 
@@ -159,6 +181,57 @@ RSpec.describe "Yeptris::JSON.dump string encodings (yeptris-ruby#455)" do
         expect { JSON.generate("k" => str) }.to raise_error(JSON::GeneratorError)
         expect { ::Yeptris::JSON.dump({ "k" => str }) }.not_to raise_error
       end
+    end
+  end
+
+  # yeptris#1886 (engine 0.6.112): the engine's builder validates UTF-8
+  # at the system boundary — a scalar value, a mapping key or a bulk
+  # slice carrying ill-formed bytes answers ERROR_ENCODING with the
+  # document untouched and the reason (a byte offset into the entry
+  # blob) on the error channel. The builder routes therefore refuse the
+  # byte pass-through the three cells above used to pin; the byte-writing
+  # routes build no document and keep it (the divergence JSON.generate
+  # refuses). The gem names the offending string the offset cannot.
+  describe "a trusted-encoding string whose bytes are ill-formed UTF-8 is refused by the builder" do
+    ILL_FORMED.each do |label, (str, bytes)|
+      it "#{label} — EncodingError on the builder routes, bytes on the byte-writing ones" do
+        # never a vacuous pass on a leg without the builder routes
+        expect(builder_routes).not_to be_empty
+        host = { "k" => [str] }
+        builder_routes.each do |route, dump|
+          raised = nil
+          begin
+            dump.call(host)
+          rescue ::Yeptris::JSON::Error => e
+            raised = e
+          end
+          expect(raised).to be_a(::Yeptris::JSON::EncodingError), route
+          # a DumpError: the class the builder routes raised before the
+          # engine gated the boundary, so no existing rescue breaks
+          expect(raised).to be_a(::Yeptris::JSON::DumpError), route
+          # the engine's own reason, byte offset and all
+          expect(raised.message).to match(/ill-formed UTF-8 at byte \d+/), route
+          # the string the offset cannot name, and the fix
+          expect(raised.message).to include("#{str.inspect} in #{str.encoding.name}"), route
+          expect(raised.message).to include("requires valid UTF-8"), route
+          expect(raised.message).to include("encode the string to UTF-8 first"), route
+        end
+        byte_routes.each do |route, dump|
+          expect(dump.call(host).b).to eq("{\"k\":[\"#{bytes}\"]}".b), route
+        end
+      end
+    end
+
+    it "names an ill-formed KEY — the first offender in the walk's own order" do
+      raised = nil
+      begin
+        without_native do
+          without_marshal_face { ::Yeptris::JSON.dump({ "\xFF".b => ["\xE9".b] }) }
+        end
+      rescue ::Yeptris::JSON::EncodingError => e
+        raised = e
+      end
+      expect(raised.message).to include('"\\xFF" in ASCII-8BIT')
     end
   end
 
