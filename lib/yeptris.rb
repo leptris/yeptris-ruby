@@ -35,6 +35,36 @@ module Yeptris
   # builder refuses (cycles, unsupported objects).
   class DumpError < Error; end
 
+  # The engine's builder keeps a UTF-8 gate at the system boundary
+  # (yeptris#1886, engine 0.6.112): a scalar value, a mapping key or a
+  # bulk-builder slice carrying ill-formed bytes — an overlong form, a
+  # lone continuation byte, a truncated sequence, a surrogate, a code
+  # point above U+10FFFF, a raw FE/FF — answers ERROR_ENCODING with the
+  # document untouched. A DumpError subclass, so every `rescue
+  # DumpError` around a dump keeps catching it (the raw status leaked
+  # as one before). The name SHADOWS ::EncodingError inside this
+  # namespace: write the core class qualified (lib/yeptris/json.rb's
+  # dump_text rescues ::EncodingError for a transcode failure).
+  class EncodingError < DumpError; end
+
+  # The builder's refusal, messaged ONCE for every face that raises a
+  # document from Ruby strings (the YAML bulk builder, the JSON dump
+  # walk): the engine's reason carries a byte offset into the builder's
+  # ENTRY BLOB — a coordinate no caller can map back to a value — so the
+  # message carries the requirement and the fix, and the calling face's
+  # own locator names the offending string when it found one.
+  # @api private
+  def self.builder_encoding_message(offender = nil)
+    subject = ""
+    if offender
+      preview = offender.byteslice(0, 32).inspect
+      preview = "#{preview}..." if offender.bytesize > 32
+      subject = "#{preview} in #{offender.encoding.name}: "
+    end
+    "#{subject}#{FFI.last_error_message} (the builder requires valid UTF-8 in " \
+    "every scalar value and key, yeptris#1886; encode the string to UTF-8 first)"
+  end
+
   # Input coercion — the ONE place the input boundary is typed
   # (no respond_to? duck-probing): IO-like objects read, Strings
   # pass through, anything else must be stringable and is.
