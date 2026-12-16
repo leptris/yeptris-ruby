@@ -19,6 +19,10 @@ RSpec.describe "BulkBuilder string_style mirrors Psych.dump" do
       # ScalarScanner parses "07:00:00" plain as Integer — lutaml-model
       # round-trips hit this); psych dumps them quoted
       "07:00:00", "00:30", "09:59:59", "0:1",
+      # comma-decimal forms (yeptris-ruby #481): the legacy
+      # ScalarScanner comma shapes reshape under compat_11 — psych
+      # dumps them quoted
+      "81,2", "82,0", "0,41", "1,000", "1,2.5", "12,34,56",
     ]
     probes.each do |text|
       psych_text = Psych.dump(text)

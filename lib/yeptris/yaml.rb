@@ -566,14 +566,25 @@ module Yeptris
         # "07:00:00" plain re-reads as Integer, so leading-zero hours
         # quote too (psych dumps them quoted)
         return false if s.match?(/\A[-+]?[0-9][0-9_]*(:[0-5]?[0-9])+\z/)
-        return false if s.match?(/\A[-+]?(0|[1-9][0-9_]*)\z/)
+        # decimal int: the compat resolver's legacy separator grammar —
+        # commas and underscores anywhere (both the resolver and psych's
+        # INTEGER_LEGACY accept them; #481: "81,2" plain re-read as
+        # 812). The leading-0 invalid-octal family ("0,8") stays a
+        # String in both engines — the number kernel's base-8 parse
+        # rejects an 8/9 — and psych dumps it plain.
+        return false if s.match?(/\A[-+]?[0-9_,]*[0-9][0-9_,]*\z/) &&
+                        !s.delete(",_").match?(/\A[-+]?0[0-9]*[89]/)
         # compat's float grammar REQUIRES the dot ("1e3" re-reads as a
         # String and may dump plain); psych's FLOAT has no trailing
         # [.:] group — "1.2.3" is a String and dumps plain (pinned by
-        # spec/yaml_spec.rb)
-        return false if s.match?(/\A[-+]?[0-9][0-9_]*\.[0-9_]*([eE][-+]?[0-9]+)?\z/)
+        # spec/yaml_spec.rb). The comma/underscore separators are the
+        # legacy forms (#481): "81,2.5" / "1,.5" / "_.5" all reshape.
+        return false if s.match?(/\A[-+]?(?:[0-9_,]*[0-9][0-9_,]*\.[0-9_,]*|[0-9_,]*\.[0-9_,]*[0-9][0-9_,]*)(?:[eE][-+]?[0-9]+)?\z/)
         return false if s.match?(/\A[-+]?[0-9][0-9_]*(:[0-5]?[0-9])+\.[0-9_]*\z/)
-        return false if s.match?(/\A[-+]?(0x[0-9a-fA-F_]+|0b[01_]+|0o?[0-7_]+)\z/)
+        # radix prefixes: psych's legacy forms allow comma/underscore
+        # separators after the prefix (#481); the 0o/0 spellings keep
+        # their prefix shape.
+        return false if s.match?(/\A[-+]?(0x[_,]*[0-9a-fA-F][0-9a-fA-F_,]*|0b[_,]*[01][01_,]*|0o[0-7_]+|0[_,]*[0-7][0-7_,]*)\z/)
         return false if s.match?(/\A[-+]?\.(inf|Inf|INF)\z|\A\.(nan|NaN|NAN)\z/)
         !s.match?(/\A\d{4}-\d\d?-\d\d?([Tt ]|$)/)
       end
