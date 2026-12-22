@@ -346,6 +346,35 @@ module Ractor466Faces
   end
 end
 
+# The native-extension faces (the main-Ractor gate): the precompiled
+# native materializer (ext/yeptris_native) has NOT declared itself
+# Ractor-safe — its mode globals are process-wide (the #460 doctrine,
+# Tape::Columns#native_fast_path?) — so JSON.load, JSON.dump and
+# CBOR.load skip it inside a non-main Ractor and carry the pure-FFI
+# ladder instead (without the guard a Ractor call raised
+# Ractor::UnsafeError, "ractor unsafe method called from not main
+# ractor"). The Psych tag registries (load_tags / dump_tags /
+# domain_types) are module ivars holding mutable Hashes — domain_types
+# holds Procs, never shareable — so the getters answer the shared
+# EMPTY_REGISTRY inside a non-main Ractor, and the revival paths
+# (Psych.unsafe_load, Visitors::ToRuby) keep working plain-data.
+module RactorNativeFaces
+  module_function
+
+  JSON_SRC = '{"a":[1,2.5,"x",true,null],"b":{"c":false},"list":[1,2,3,4]}'
+  YAML_SRC = "defaults: &d\n  a: 1\n  b: 2\nitem:\n  <<: *d\n  x: val\n"
+
+  def capture(json_src, yaml_src)
+    parsed = Yeptris::JSON.load(json_src)
+    [parsed,
+     Yeptris::JSON.dump(parsed),
+     Yeptris::JSON.dump(parsed, pretty: true),
+     Yeptris::CBOR.load(Yeptris::CBOR.dump(parsed)),
+     Yeptris::Psych.unsafe_load(yaml_src),
+     Yeptris::Psych::Visitors::ToRuby.visit(Yeptris::Psych.parse(yaml_src))]
+  end
+end
+
 RSpec.describe "Ractor" do
   before do
     skip "Ractor aborts the 3.0 VM (core dump); 3.1+ runs it stable" unless RACTOR_SUPPORTED
@@ -749,5 +778,62 @@ RSpec.describe "Ractor" do
       )
     end
     GC.start
+  end
+
+  # The native fast paths and the Psych tag registries are main-Ractor
+  # state. JSON.load / JSON.dump / CBOR.load skip the native
+  # materializer in a non-main Ractor (the #460 doctrine — the
+  # extension has not declared itself Ractor-safe), and the registries
+  # answer the shared EMPTY_REGISTRY there, so the revival paths keep
+  # working plain-data. The pin: 4 parallel Ractors x 25 rounds = x100
+  # over the whole capture, every answer equal to the main-Ractor one.
+  it "runs the JSON, CBOR and revival faces inside parallel Ractors (the native-extension gate, x100)" do
+    expected = RactorNativeFaces.capture(RactorNativeFaces::JSON_SRC,
+                                         RactorNativeFaces::YAML_SRC)
+    expect(expected[0]).to eq("a" => [1, 2.5, "x", true, nil],
+                              "b" => { "c" => false }, "list" => [1, 2, 3, 4])
+    expect(expected[1]).to include('"a":[1,2.5,"x",true,null]')
+    expect(expected[2]).to include("\n  \"a\"")
+    expect(expected[3]).to eq(expected[0]) # the CBOR round trip
+    expect(expected[4]).to eq("defaults" => { "a" => 1, "b" => 2 },
+                              "item" => { "a" => 1, "b" => 2, "x" => "val" })
+    expect(expected[5]).to eq(expected[4]) # ToRuby over the Nodes tree
+
+    rs = 4.times.map do
+      Ractor.new(RactorNativeFaces::JSON_SRC, RactorNativeFaces::YAML_SRC) do |j, y|
+        last = nil
+        25.times { last = RactorNativeFaces.capture(j, y) }
+        last
+      end
+    end
+    results = rs.map { |r| take_bounded(r) }.compact
+    expect(results).to all(eq(expected))
+  end
+
+  # The main-Ractor state boundary: the Psych tag registries are module
+  # ivars holding mutable Hashes (domain_types holds Procs — never
+  # shareable), so the getters answer the shared frozen EMPTY_REGISTRY
+  # inside a non-main Ractor; Yeptris.debug? reads the ENV memo without
+  # writing a module ivar off the main Ractor. A domain type registered
+  # on the main Ractor is invisible in the Ractor (its block cannot
+  # cross the boundary) — the revival paths stay plain-data.
+  it "answers the Psych tag registries empty inside a non-main Ractor" do
+    Yeptris::Psych.add_domain_type("mygem", "ractor_upper") { |_k, r| r }
+    begin
+      expect(Yeptris::Psych.domain_types).not_to be_empty
+      r = Ractor.new do
+        [Yeptris::Psych.load_tags, Yeptris::Psych.dump_tags,
+         Yeptris::Psych.domain_types, Yeptris.debug?,
+         Yeptris::Psych.unsafe_load("a: 1\n")]
+      end
+      got = take_bounded(r)
+      expect(got[0]).to eq({})
+      expect(got[1]).to eq({})
+      expect(got[2]).to eq({})
+      expect(got[3]).to eq(Yeptris.debug?)
+      expect(got[4]).to eq("a" => 1)
+    ensure
+      Yeptris::Psych.domain_types.clear
+    end
   end
 end

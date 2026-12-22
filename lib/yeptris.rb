@@ -8,11 +8,15 @@ module Yeptris
   # Informational notices are OPT-IN (yeptris-ruby#217): consumers
   # embed yeptris inside CLIs that assert clean stderr, and a
   # successful fallback is not a warning. YEPTRIS_DEBUG=1 turns the
-  # notices on.
+  # notices on. The memo is set on the main Ractor only: a non-main
+  # Ractor may not write a module ivar (Ractor::IsolationError), so it
+  # computes the (Ractor-safe) ENV read fresh.
   def self.debug?
     return @debug unless @debug.nil?
     v = ENV["YEPTRIS_DEBUG"]
-    @debug = !v.nil? && !v.empty? && v != "0"
+    result = !v.nil? && !v.empty? && v != "0"
+    @debug = result if main_ractor?
+    result
   end
   # The error hierarchy lives in THIS file (the parent namespace's
   # own file): nested constants do not trigger a parent-constant

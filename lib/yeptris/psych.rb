@@ -29,9 +29,22 @@ module Yeptris
     # load_tags maps a serialized tag to the Class that revives it;
     # dump_tags overrides the emitted tag for a Class. Consulted by
     # the revival visitor (custom tags) and the dumper's tag choice.
+    #
+    # Ractor boundary: the registries are module ivars holding mutable
+    # Hashes (domain_types holds Procs), which a non-main Ractor cannot
+    # read (Ractor::IsolationError) — and a Proc could not be called
+    # there anyway (not shareable). Inside a non-main Ractor the
+    # getters answer EMPTY_REGISTRY (frozen, shareable), so the
+    # parse/revival paths keep working plain-data: tags registered on
+    # the main Ractor are not visible across Ractors (stdlib Psych's
+    # tag state is main-Ractor state the same way). Mutating
+    # (add_tag/domain_types=) stays main-Ractor-only.
+    EMPTY_REGISTRY = {}.freeze
+
     class << self
       def load_tags
-        @load_tags ||= {}
+        return @load_tags ||= {} if Yeptris.main_ractor?
+        EMPTY_REGISTRY
       end
 
       def load_tags=(tags)
@@ -39,7 +52,8 @@ module Yeptris
       end
 
       def dump_tags
-        @dump_tags ||= {}
+        return @dump_tags ||= {} if Yeptris.main_ractor?
+        EMPTY_REGISTRY
       end
 
       def dump_tags=(tags)
@@ -51,7 +65,8 @@ module Yeptris
       # undefined-method report). Keys are normalized tag strings
       # ("tag:DOMAIN:TYPE"), values are [key, block] post-processors.
       def domain_types
-        @domain_types ||= {}
+        return @domain_types ||= {} if Yeptris.main_ractor?
+        EMPTY_REGISTRY
       end
 
       def domain_types=(types)
