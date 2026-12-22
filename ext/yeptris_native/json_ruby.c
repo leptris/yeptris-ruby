@@ -265,7 +265,8 @@ typedef struct {
     size_t nalloc; /* RVALUEs built in this window (the GC policy's input) */
     char* own;     /* the heap input copy for the documents past sbuf (NULL once released) */
     char sbuf[YEP_JR_SBUF]; /* the private input copy: no malloc on the small lane */
-    VALUE gc_was_disabled; /* Qfalse when this call paused the GC */
+    int gc_paused; /* this call joined the GC-pause window */
+    int gc_owner;  /* 1 when this call opened the window (paused the GC) */
     /* the value stack */
     VALUE inline_stack[YEP_JR_STACK];
     VALUE* stack;
@@ -860,6 +861,55 @@ static JR_NOINLINE int yep_gc_compacting(void) {
     return RTEST(rb_funcall(rb_mGC, id_auto_compact, 0));
 }
 
+/* ---- the shared GC-pause window ----------------------------------------
+ * rb_gc_disable/rb_gc_enable drive ONE process-wide flag, and concurrent
+ * disable/enable pairs from parallel Ractors lose updates: a balanced
+ * pair can leave GC disabled (verified on Ruby 4.0.7 — parallel Ractors
+ * doing GC.disable/GC.enable leave the main Ractor's GC off). Every
+ * pause window in this extension (the JSON parse, the CBOR decode, the
+ * YAML loader) therefore funnels through yep_rb_gc_pause_enter/leave:
+ * the FIRST entrant disables GC (paused_on remembers whether GC was on,
+ * so a caller that had disabled GC itself keeps it disabled), later
+ * entrants ride the open window, and the LAST leaver re-enables only
+ * when the opener paused it. Only the window transitions take the
+ * spinlock — parses still run in parallel. */
+#if defined(_MSC_VER)
+#include <intrin.h>
+typedef long yep_gc_lock_t;
+static void yep_gc_lock(yep_gc_lock_t* l) { while (_InterlockedExchange(l, 1)) { ; } }
+static void yep_gc_unlock(yep_gc_lock_t* l) { _InterlockedExchange(l, 0); }
+#else
+typedef volatile int yep_gc_lock_t;
+static void yep_gc_lock(yep_gc_lock_t* l) { while (__sync_lock_test_and_set(l, 1)) { ; } }
+static void yep_gc_unlock(yep_gc_lock_t* l) { __sync_lock_release(l); }
+#endif
+
+static yep_gc_lock_t yep_gc_win_lock = 0;
+static int yep_gc_win_active = 0;
+static int yep_gc_win_paused_on = 0;
+
+/* Returns 1 when this call opened the window (paused the GC). */
+int yep_rb_gc_pause_enter(void) {
+    int owner;
+    yep_gc_lock(&yep_gc_win_lock);
+    owner = (yep_gc_win_active == 0);
+    if (owner) {
+        yep_gc_win_paused_on = (rb_gc_disable() == Qfalse);
+    }
+    yep_gc_win_active++;
+    yep_gc_unlock(&yep_gc_win_lock);
+    return owner;
+}
+
+void yep_rb_gc_pause_leave(void) {
+    yep_gc_lock(&yep_gc_win_lock);
+    if (--yep_gc_win_active == 0 && yep_gc_win_paused_on) {
+        yep_gc_win_paused_on = 0;
+        rb_gc_enable();
+    }
+    yep_gc_unlock(&yep_gc_win_lock);
+}
+
 static void jr_release(jr* j) {
     if (j->holder != Qnil) {
         /* release the buffer now: the parse is over, and the object
@@ -882,10 +932,10 @@ static void jr_release(jr* j) {
         free(j->own);
         j->own = NULL;
     }
-    if (j->gc_was_disabled == Qfalse) {
-        /* this call paused the GC: restore it even on the raise path */
-        j->gc_was_disabled = Qtrue;
-        rb_gc_enable();
+    if (j->gc_paused) {
+        /* this call joined the pause window: leave it even on the raise path */
+        j->gc_paused = 0;
+        yep_rb_gc_pause_leave();
     }
 }
 
@@ -922,7 +972,8 @@ VALUE yep_rb_parse_json(VALUE input, int strict_dup) {
     j.root = Qnil;
     j.nalloc = 0;
     j.own = NULL;
-    j.gc_was_disabled = Qtrue;
+    j.gc_paused = 0;
+    j.gc_owner = 0;
     j.stack = j.inline_stack;
     j.capa = YEP_JR_STACK;
     j.sp = 0;
@@ -962,9 +1013,10 @@ VALUE yep_rb_parse_json(VALUE input, int strict_dup) {
         j.p = RSTRING_PTR(input);
     }
     if (paused) {
-        j.gc_was_disabled = rb_gc_disable(); /* Qfalse: this call did the pausing */
+        j.gc_owner = yep_rb_gc_pause_enter();
+        j.gc_paused = 1;
     }
-    if (adaptive && j.gc_was_disabled == Qfalse && yep_gc_debt >= YEP_GC_ADAPTIVE_MIN) {
+    if (adaptive && j.gc_owner && yep_gc_debt >= YEP_GC_ADAPTIVE_MIN) {
         /* nothing of this parse exists yet: the earlier windows' trees are
          * garbage or retained, whichever the caller made of them */
         yep_gc_debt = 0;
