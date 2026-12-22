@@ -191,6 +191,18 @@ wrong-ABI guard).
 
 == Shipped beyond the original plan
 
+* **Ractor support** — the public surface works inside non-main
+  Ractors and across parallel Ractors: YAML/JSON/CBOR load & dump,
+  the DOM (`Document`/`Node`), streams, events, schema descriptors,
+  validation and plans. The native materializer declares itself
+  Ractor-safe (`rb_ext_ractor_safe`), so the fast paths (JSON,
+  CBOR, the tape column reads) serve Ractors too. Two main-Ractor
+  boundaries remain, by Ruby's own rules: the `Yeptris::Psych` tag
+  registries (`load_tags`/`dump_tags`/`domain_types`) are configured
+  on the main Ractor and read by Ractors as frozen snapshots (a
+  Ractor cannot mutate them; `domain_types` converter procs are
+  main-Ractor-only), and a handle a Ractor creates is caller-owned —
+  call `#free` (the GC backstop registers on the main Ractor only).
 * The columnar value drain (bulk, pre-converted typed columns — the
   load fast path) and the bulk DOM builder (one `document_build`
   call per dump).

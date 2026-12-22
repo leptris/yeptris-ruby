@@ -312,14 +312,13 @@ module Yeptris
 
         private
 
-        # The native materializer is a C extension that has NOT
-        # declared itself Ractor-safe (rb_ext_ractor_safe; its mode
-        # globals are process-wide), so calling it from a non-main
-        # Ractor raises Ractor::UnsafeError. Inside a Ractor the
-        # pure-FFI reads serve instead — the same frozen-offset
-        # contract, same results, just slower.
+        # The native materializer declares itself Ractor-safe
+        # (rb_ext_ractor_safe in its Init, yeptris-ruby Ractor
+        # campaign), so the bulk reads serve non-main Ractors too —
+        # the pure-FFI path below stays the fallback when the native
+        # bundle is absent (the capability const above).
         def native_fast_path?
-          NATIVE && ::Yeptris.main_ractor?
+          NATIVE
         end
 
         def ensure_alive!

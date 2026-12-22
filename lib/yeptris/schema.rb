@@ -28,13 +28,17 @@ module Yeptris
     class << self
       def headroom_supported?
         return @headroom_supported unless @headroom_supported.nil?
-        @headroom_supported = begin
+        v = begin
           load("x: 1\n",
                desc: [{ kind: :mapping, child_index: 1, child_count: 1 },
                       { wire_name: "x", kind: :scalar, type: :any }]) && true
         rescue Error, Yeptris::ParseError, Yeptris::Error
           false
         end
+        # the memo is a boolean (shareable, readable from any Ractor)
+        # — only the main Ractor may write the module ivar
+        @headroom_supported = v if Yeptris.main_ractor?
+        v
       end
     end
     class RequiredMissing < Error; end
