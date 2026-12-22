@@ -902,4 +902,42 @@ RSpec.describe "Ractor" do
     r = Ractor.new { [Yeptris.debug?, Yeptris::Schema.headroom_supported?] }
     expect(take_bounded(r)).to eq(expected)
   end
+
+  # The GC pause window shared by the native parse/decode/load paths:
+  # rb_gc_disable/rb_gc_enable drive one process-wide flag, and parallel
+  # Ractors toggling it lose updates (a balanced pair can leave GC off
+  # for the whole process — the #259 symptom). Parallel native loads in
+  # the :disable pause mode (the x86_64 default) must leave the main
+  # Ractor's GC enabled, and a caller who had disabled GC keeps it off.
+  it "leaves GC enabled after parallel native loads in the disable pause mode" do
+    skip "native materializer not loaded (FFI ladder carries this run)" unless defined?(::Yeptris::Native)
+
+    prev = ::Yeptris::Native.gc_mode
+    ::Yeptris::Native.gc_mode = :disable
+    was = GC.disable
+    GC.enable unless was
+    expect(was).to be(false) # the probe's baseline: GC on
+    src = RactorNativeFaces::JSON_SRC
+    rs = 4.times.map do
+      Ractor.new(src) do |s|
+        25.times do
+          Yeptris::JSON.load(s)
+          Yeptris::CBOR.load("\xA1\x61\x6B\x01")
+          Yeptris::Native.load("a: [1, 2]\n", nil)
+        end
+        true
+      end
+    end
+    expect(rs.map { |r| take_bounded(r) }).to all(eq(true))
+    disabled = GC.disable
+    GC.enable unless disabled
+    expect(disabled).to be(false)
+
+    GC.disable
+    take_bounded(Ractor.new { Yeptris::CBOR.load("\xA1\x61\x6B\x01") })
+    expect(GC.disable).to be(true) # a pre-disabled GC stays disabled
+  ensure
+    GC.enable
+    ::Yeptris::Native.gc_mode = prev if defined?(prev) && prev && defined?(::Yeptris::Native)
+  end
 end

@@ -21,6 +21,9 @@
 
 static rb_encoding* utf8_enc;
 
+extern int yep_rb_gc_pause_enter(void);
+extern void yep_rb_gc_pause_leave(void);
+
 typedef struct {
     VALUE stack[YEP_RB_MAX_DEPTH];
     VALUE keys[YEP_RB_MAX_DEPTH]; /* pending map key at this depth */
@@ -324,12 +327,10 @@ static VALUE native_load(VALUE self, VALUE input, VALUE schema) {
     c.root = Qnil;
     c.pending_anchor = Qnil;
     c.anchors = rb_hash_new();
-    VALUE already = rb_gc_disable();
+    (void)yep_rb_gc_pause_enter();
     YeptrisStatus st = yeptris_visit(RSTRING_PTR(input), (size_t)RSTRING_LEN(input),
                                      (YeptrisSchema)sch, &k_vt, &c);
-    if (already == Qfalse) {
-        rb_gc_enable();
-    }
+    yep_rb_gc_pause_leave();
     return ctx_result(&c, st);
 }
 

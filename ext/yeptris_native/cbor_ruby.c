@@ -22,6 +22,9 @@
 
 static rb_encoding* cr_utf8_enc;
 
+extern int yep_rb_gc_pause_enter(void);
+extern void yep_rb_gc_pause_leave(void);
+
 /* Map keys repeat across records in CBOR corpora; interning shares one
  * VALUE per distinct key (the json_ruby.c on_key pattern, #157). */
 static VALUE cr_key_str(const char* p, size_t len) {
@@ -175,8 +178,10 @@ VALUE yep_rb_cbor_load(const char* p, size_t len, int strict) {
     YeptrisStatus st = YEPTRIS_OK;
     /* the decoder reads the caller's buffer directly; GC off across
      * the pass (a compaction would move the String under p — the
-     * #160 bus error) */
-    VALUE gc_on = rb_gc_disable();
+     * #160 bus error). The shared pause window coordinates parallel
+     * Ractors: rb_gc_disable's process-wide flag loses concurrent
+     * disable/enable pairs. */
+    (void)yep_rb_gc_pause_enter();
     struct rv_ctx ctx;
     ctx.stack = rb_ary_new();
     ctx.root = Qnil;
@@ -186,14 +191,11 @@ VALUE yep_rb_cbor_load(const char* p, size_t len, int strict) {
     yep_cbor_sink sink = RV_SINK;
     sink.ctx = &ctx;
     st = yep_cbor_decode_gen((const unsigned char*)p, len, strict, NULL, &sink);
-    /* rb_gc_disable returns Qfalse when GC was ON — enable exactly
-     * then (the old RTEST(gc_on) tested the inverted sense, so every
-     * CBOR load left GC permanently off; the Init self-check rides
-     * this path too, so one require disabled GC for the process —
-     * #259's linear RSS growth and never-running finalizers) */
-    if (gc_on == Qfalse) {
-        rb_gc_enable();
-    }
+    /* the window restores the prior GC state exactly: a pre-disabled
+     * GC stays disabled (#259's polarity — the Init self-check rides
+     * this path too, so a lost enable disabled GC for the whole
+     * process: linear RSS growth, never-running finalizers) */
+    yep_rb_gc_pause_leave();
     if (st != YEPTRIS_OK) {
         return Qundef;
     }
