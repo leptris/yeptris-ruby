@@ -44,13 +44,6 @@ module Yeptris
     # rather than flagging the data (relaton/relaton#413, the ask in
     # yeptris-ruby#335). Default stays the json-gem-parity strictness.
     def load(source, allow_duplicate_key: false)
-      # The native materializer is a C extension that has NOT declared
-      # itself Ractor-safe (its mode globals are process-wide — the
-      # #460 doctrine, the same guard Tape::Columns#native_fast_path?
-      # takes): calling it from a non-main Ractor raises
-      # Ractor::UnsafeError. Inside a Ractor the FFI ladder below
-      # serves instead — same results, no native fast path.
-      main_ractor = ::Yeptris.main_ractor?
       # The native face takes the String itself, so a String source pays
       # nothing for the input coercion or the strictness computation
       # below — on the 142-byte lane that pair was a sixth of the whole
@@ -58,7 +51,7 @@ module Yeptris
       # call, by the call itself: `defined?(::Yeptris::Native)` cost 45 ns
       # a call, and specs force the FFI routes by removing the const
       # (json_parity_spec).
-      if String === source && main_ractor
+      if String === source
         begin
           return ::Yeptris::Native.load_json(source, !allow_duplicate_key && STRICT_DUPLICATE_KEYS)
         rescue ::Yeptris::ParseError => e
@@ -72,7 +65,7 @@ module Yeptris
       strict = STRICT_DUPLICATE_KEYS && !allow_duplicate_key
       source = ::Yeptris.read_input(source)
       source = source.to_s
-      if defined?(::Yeptris::Native) && main_ractor
+      if defined?(::Yeptris::Native)
         begin
           return ::Yeptris::Native.load_json(source, strict)
         rescue ::Yeptris::ParseError => e
@@ -474,10 +467,7 @@ module Yeptris
 
     def dump(obj, pretty: false, indent: "  ")
       unless pretty
-        # The native materializer is main-Ractor-only (the #460
-        # doctrine): inside a non-main Ractor the marshal route below
-        # serves instead — same bytes, no native fast path.
-        if NATIVE_DUMP && ::Yeptris.main_ractor?
+        if NATIVE_DUMP
           begin
             return ::Yeptris::Native.dump_json(obj)
           rescue NameError => e

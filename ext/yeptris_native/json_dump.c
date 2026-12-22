@@ -492,11 +492,22 @@ static void jb_value(jb* b, VALUE v) {
     }
     /* Date / Time: iso8601, double-quoted (the place_obj contract).
      * The classes resolve lazily — the face must not depend on
-     * `date`/`time` being loaded before the first such value. */
+     * `date`/`time` being loaded before the first such value. The
+     * pair publishes in a reader-safe order for parallel Ractors
+     * (yeptris-ruby Ractor campaign): both classes resolve into
+     * locals first; time_class is stored before date_class, whose
+     * non-nil value is the "initialised" sentinel the condition
+     * below tests — a reader never sees date_class set with
+     * time_class still Qnil. */
     if (yep_jb_date_class == Qnil) {
-        yep_jb_date_class = rb_const_defined(rb_cObject, rb_intern("Date"))
-                                ? rb_path2class("Date") : Qfalse;
-        yep_jb_time_class = rb_const_defined(rb_cObject, rb_intern("Time")) ? rb_path2class("Time") : Qfalse;
+        VALUE dc = rb_const_defined(rb_cObject, rb_intern("Date"))
+                       ? rb_path2class("Date")
+                       : Qfalse;
+        VALUE tc = rb_const_defined(rb_cObject, rb_intern("Time"))
+                       ? rb_path2class("Time")
+                       : Qfalse;
+        yep_jb_time_class = tc;
+        yep_jb_date_class = dc;
     }
     if ((yep_jb_date_class != Qfalse && rb_obj_is_kind_of(v, yep_jb_date_class)) ||
         (yep_jb_time_class != Qfalse && rb_obj_is_kind_of(v, yep_jb_time_class))) {

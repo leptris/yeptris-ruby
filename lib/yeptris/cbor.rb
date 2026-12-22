@@ -31,12 +31,9 @@ module Yeptris
 
       # #157: the native materializer (decode + direct VALUE
       # construction in one C pass) when the extension is loaded;
-      # the FFI ladder otherwise. Main-Ractor-only (the #460
-      # doctrine, Tape::Columns#native_fast_path?'s guard): the
-      # extension has not declared itself Ractor-safe, so a non-main
-      # Ractor call would raise Ractor::UnsafeError.
-      if ::Yeptris.main_ractor? &&
-         defined?(::Yeptris::Native) && ::Yeptris::Native.respond_to?(:cbor_load)
+      # the FFI ladder otherwise. The extension declares itself
+      # Ractor-safe (rb_ext_ractor_safe), so Ractors ride it too.
+      if defined?(::Yeptris::Native) && ::Yeptris::Native.respond_to?(:cbor_load)
         return ::Yeptris::Native.cbor_load(data, strict)
       end
 

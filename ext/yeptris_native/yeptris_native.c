@@ -547,6 +547,22 @@ RUBY_FUNC_EXPORTED void Init_native_3_4(void);
 RUBY_FUNC_EXPORTED void Init_native_4_0(void);
 RUBY_FUNC_EXPORTED void Init_native_4_1(void);
 RUBY_FUNC_EXPORTED void Init_native(void) {
+    /* Declare the extension Ractor-aware (Ruby 3.0+, yeptris-ruby
+     * Ractor campaign): without this every Native method raises
+     * Ractor::UnsafeError when called from a non-main Ractor — the
+     * JSON.load / JSON.dump / CBOR.load fast paths and the tape
+     * column reads all ride this bundle. The C side is audited for
+     * it: per-call state lives on the caller's stack (jr, jb, rv_ctx,
+     * the token cache); the only process-wide state is the tuning ints
+     * (mode knobs, GVL-serialised), one-time-initialised caches
+     * (encodings, interned IDs, the frozen GC key-words hash built in
+     * yep_rb_init_json), and the GC disable/enable window (process-
+     * wide by MRI's design; the was_disabled save restores the prior
+     * state). Lazy initialisers publish in an order readers can see
+     * (json_dump.c's Date/Time class pair). */
+#if defined(HAVE_RB_EXT_RACTOR_SAFE)
+    rb_ext_ractor_safe(true);
+#endif
     utf8_enc = rb_utf8_encoding();
     yep_rb_init_json();
     native_self_check();

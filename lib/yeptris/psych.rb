@@ -30,34 +30,47 @@ module Yeptris
     # dump_tags overrides the emitted tag for a Class. Consulted by
     # the revival visitor (custom tags) and the dumper's tag choice.
     #
-    # Ractor boundary: the registries are module ivars holding mutable
-    # Hashes (domain_types holds Procs), which a non-main Ractor cannot
-    # read (Ractor::IsolationError) — and a Proc could not be called
-    # there anyway (not shareable). Inside a non-main Ractor the
-    # getters answer EMPTY_REGISTRY (frozen, shareable), so the
-    # parse/revival paths keep working plain-data: tags registered on
-    # the main Ractor are not visible across Ractors (stdlib Psych's
-    # tag state is main-Ractor state the same way). Mutating
-    # (add_tag/domain_types=) stays main-Ractor-only.
-    EMPTY_REGISTRY = {}.freeze
-
+    # Ractor boundary: the registries are mutable Hashes owned by the
+    # main Ractor (the tag APIs mutate them in place). A non-main
+    # Ractor may not read a class/module ivar holding an unshareable
+    # value (Ractor::IsolationError), so the getters keep a frozen,
+    # deeply-shareable snapshot in a sibling ivar: the main Ractor
+    # refreshes it on every getter call and through the mutators below
+    # (a direct mutation of a returned hash is picked up at the next
+    # main-Ractor getter call), and a non-main Ractor reads the
+    # snapshot. domain_types' values are Procs — never shareable: a
+    # non-main Ractor always answers the empty registry (it cannot
+    # call the main Ractor's converter procs; the revival paths keep
+    # working plain-data), and the mutators below raise a clear error
+    # off the main Ractor.
+    SHARED_EMPTY_TAGS = {}.freeze
     class << self
       def load_tags
-        return @load_tags ||= {} if Yeptris.main_ractor?
-        EMPTY_REGISTRY
+        return @load_tags_shared || SHARED_EMPTY_TAGS unless Yeptris.main_ractor?
+
+        tags = (@load_tags ||= {})
+        @load_tags_shared = shareable_registry(tags)
+        tags
       end
 
       def load_tags=(tags)
+        require_main_ractor!("load_tags=")
         @load_tags = tags
+        @load_tags_shared = shareable_registry(tags)
       end
 
       def dump_tags
-        return @dump_tags ||= {} if Yeptris.main_ractor?
-        EMPTY_REGISTRY
+        return @dump_tags_shared || SHARED_EMPTY_TAGS unless Yeptris.main_ractor?
+
+        tags = (@dump_tags ||= {})
+        @dump_tags_shared = shareable_registry(tags)
+        tags
       end
 
       def dump_tags=(tags)
+        require_main_ractor!("dump_tags=")
         @dump_tags = tags
+        @dump_tags_shared = shareable_registry(tags)
       end
 
       # The third registry (stdlib psych carries all three; the rebind
@@ -65,32 +78,66 @@ module Yeptris
       # undefined-method report). Keys are normalized tag strings
       # ("tag:DOMAIN:TYPE"), values are [key, block] post-processors.
       def domain_types
-        return @domain_types ||= {} if Yeptris.main_ractor?
-        EMPTY_REGISTRY
+        return SHARED_EMPTY_TAGS unless Yeptris.main_ractor?
+
+        @domain_types ||= {}
       end
 
       def domain_types=(types)
+        require_main_ractor!("domain_types=")
         @domain_types = types
       end
 
       def add_domain_type(domain, type_tag, &block)
+        require_main_ractor!("add_domain_type")
         key = ["tag", domain, type_tag].join(":")
         domain_types[key] = [key, block]
         domain_types["tag:#{type_tag}"] = [key, block]
       end
 
       def add_builtin_type(type_tag, &block)
+        require_main_ractor!("add_builtin_type")
         key = ["tag", "yaml.org,2002", type_tag].join(":")
         domain_types[key] = [key, block]
       end
 
       def remove_type(type_tag)
+        require_main_ractor!("remove_type")
         domain_types.delete type_tag
       end
 
       def add_tag(tag, klass)
+        require_main_ractor!("add_tag")
         load_tags[tag] = klass.name
         dump_tags[klass] = tag
+        @load_tags_shared = shareable_registry(load_tags)
+        @dump_tags_shared = shareable_registry(dump_tags)
+      end
+
+      private
+
+      def require_main_ractor!(what)
+        return if Yeptris.main_ractor?
+
+        raise Yeptris::Error,
+              "Yeptris::Psych.#{what} mutates the process-wide tag registry; " \
+              "call it on the main Ractor"
+      end
+
+      # A frozen, deeply-shareable copy of a tag registry for non-main
+      # Ractors to read: string keys and values are frozen (classes are
+      # shareable already), the Hash itself frozen. A nil registry (the
+      # setter accepted nil) is the empty one.
+      def shareable_registry(reg)
+        return SHARED_EMPTY_TAGS if reg.nil?
+
+        snap = {}
+        reg.each do |k, v|
+          sk = k.is_a?(String) && !k.frozen? ? k.dup.freeze : k
+          sv = v.is_a?(String) && !v.frozen? ? v.dup.freeze : v
+          snap[sk] = sv
+        end
+        snap.freeze
       end
     end
 
