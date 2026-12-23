@@ -42,6 +42,12 @@ class Yeptris::Document
     # always yields the same Ruby object (identity for aliases/eql?),
     # cleared at free — no stale entries, no GC-race weak maps.
     @wrapper_cache = {}
+    # yeptris#1931: the readonly materialization memo exists from
+    # construction — Node#to_ruby writes node results into THIS
+    # document-local table from whichever Ractor owns the document,
+    # never a lazily created ivar (the audit's "first use in a worker
+    # Ractor" shape).
+    @readonly_memo = {}
     # #460: the backstop is main-Ractor-only (MRI's finalizer table
     # desyncs under parallel-Ractor define/undefine); a document
     # created inside a Ractor is caller-owned and must be #free'd.
@@ -161,7 +167,7 @@ class Yeptris::Document
   # that already produced their Ruby object keep it (leptris pattern:
   # readonly documents never change, so the memo is forever valid).
   def readonly_memo
-    @readonly_memo ||= {}
+    @readonly_memo
   end
 
   # @api private — whether the C marshal materialization lane may

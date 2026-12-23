@@ -940,4 +940,53 @@ RSpec.describe "Ractor" do
     GC.enable
     ::Yeptris::Native.gc_mode = prev if defined?(prev) && prev && defined?(::Yeptris::Native)
   end
+
+  # yeptris#1931 (the metanorma Ractor audit) — the conformance spec:
+  # a non-main Ractor parses and dumps YAML end to end.
+  it "parses and dumps YAML in a non-main Ractor (yeptris#1931)" do
+    r = Ractor.new do
+      obj = Yeptris::YAML.load("a: 1\nb: [x, z]\n")
+      [obj, Yeptris::YAML.dump(obj), Yeptris::JSON.dump(obj)]
+    end
+    expect(take_bounded(r)).to eq([{ "a" => 1, "b" => %w[x z] },
+                                   "a: 1\nb:\n- x\n- z\n",
+                                   %q({"a":1,"b":["x","z"]})])
+  end
+
+  # yeptris#1931 — the audit's three flagged memos are per-object
+  # state created with their owner: the readonly materialization memo
+  # (Document#initialize), the tape kind caches (the tape the Ractor
+  # parsed) and the revival root (ToRuby#initialize). Four parallel
+  # Ractors exercise every one; the answers equal the main Ractor's.
+  it "serves the readonly memo, tape kinds and revival root from Ractor-owned objects (yeptris#1931)" do
+    yaml = "---\nname: &n x\nref: *n\n"
+    tape_src = %q({"k":[1,2.5,"s",true,null]})
+    expected_doc = Yeptris::Document.parse("a: 1").tap(&:readonly!).root.to_ruby
+    tape = Yeptris::JSON::Tape.parse(tape_src)
+    expected_tape = [tape.kinds, tape.columns.kinds, tape.columns.kinds_bytes.bytesize]
+    tape.free
+    expected_revival = Yeptris::Psych.unsafe_load(yaml)
+
+    rs = 4.times.map do
+      Ractor.new(yaml, tape_src) do |y, t_src|
+        doc = nil
+        t = nil
+        begin
+          doc = Yeptris::Document.parse("a: 1").readonly!
+          t = Yeptris::JSON::Tape.parse(t_src)
+          [doc.root.to_ruby, t.kinds, t.columns.kinds, t.columns.kinds_bytes.bytesize,
+           Yeptris::Psych.unsafe_load(y)]
+        ensure
+          doc&.free
+          t&.free
+        end
+      end
+    end
+    results = rs.map { |r| take_bounded(r) }
+    results.each do |got|
+      expect(got[0]).to eq(expected_doc)
+      expect(got[1, 3]).to eq(expected_tape)
+      expect(got[4]).to eq(expected_revival)
+    end
+  end
 end
