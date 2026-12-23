@@ -912,6 +912,29 @@ jobs:
           fi
           exit $rc
 
+      # The 0.6.117.0 train: a cancelled build-native (macos-15) leg
+      # (the runner cancels queued macOS jobs) slipped past the job
+      # guards — a cancelled JOB is not failure() and the workflow was
+      # not cancelled — so the publish loop shipped 14 of 15 platform
+      # gems (arm64-darwin missing). Refuse to publish unless every
+      # platform the build matrices produce is in the artifact set
+      # (the leptris-ruby#745 gate, same shape).
+      - name: Verify every release platform has a gem artifact
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/.*VERSION = "\(.*\)".*/\1/p' lib/yeptris.rb | head -1)
+          [ -n "$VERSION" ] || { echo "::error::cannot read Yeptris::VERSION"; exit 1; }
+          missing=""
+          for p in aarch64-linux aarch64-linux-musl aarch64-mingw-ucrt                    arm-linux-eabihf arm-linux-musleabihf arm64-darwin                    powerpc64le-linux riscv64-linux-gnu ruby s390x-linux                    x64-mingw-ucrt x64-mingw32 x86_64-darwin x86_64-linux                    x86_64-linux-musl; do
+            if [ "$p" = "ruby" ]; then f="yeptris-${VERSION}.gem"; else f="yeptris-${VERSION}-${p}.gem"; fi
+            find pkg -name "$f" | grep -q . || missing="$missing $f"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::missing platform gems:$missing — refusing to publish a partial platform set"
+            exit 1
+          fi
+          echo "all 15 release platforms present ($VERSION)"
+
       - name: Configure RubyGems credentials (Trusted Publishing / OIDC)
         uses: rubygems/configure-rubygems-credentials@dc5a8d8553e6ee01fc26761a49e99e733d17954a # v2.1.0
 
