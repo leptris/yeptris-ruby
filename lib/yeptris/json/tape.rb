@@ -107,6 +107,14 @@ module Yeptris
       end
       alias size count
 
+      # yeptris#1931 (the Ractor memo audit): every memo ivar below
+      # and in Columns — @kinds, @offs, @lens, the convert caches — is
+      # per-OBJECT state of this tape, and the tape belongs to the
+      # Ractor that parsed it: a worker Ractor's first read writes its
+      # own object's ivar, never a class or module ivar. The laziness
+      # is the columns-lazy law (tape.h): nothing is materialized
+      # until a consumer asks for the column. The class-level rule is
+      # enforced by spec/ractor_ivar_guard_spec.rb.
       # Every record's kind, as symbols (tape.h's record kinds).
       def kinds
         ensure_alive!

@@ -409,7 +409,18 @@ module Yeptris
       # tree. The Materializer stays the plain-data fast path.
       class ToRuby
         def self.visit(node)
-          new.visit(node)
+          new(node).visit(node)
+        end
+
+        # yeptris#1931: the revival root and the anchor table exist
+        # from construction — the Ractor that runs the revival owns
+        # this visitor, so its state is created by that Ractor and no
+        # first-use ivar write ever happens on a shared object. The
+        # optional root serves a bare `ToRuby.new.visit(node)` caller
+        # (#visit adopts the first node it is handed).
+        def initialize(root = nil)
+          @root = root
+          @anchors = {}
         end
 
         # stdlib ToRuby#accept's domain post-pass: normalize the tag
@@ -428,7 +439,7 @@ module Yeptris
         end
 
         def visit(node)
-          @root ||= node
+          @root = node if @root.nil?
           result =
             case node
             when ::Yeptris::Psych::Nodes::Alias then visit_alias(node)
@@ -451,7 +462,7 @@ module Yeptris
         private
 
         def anchors
-          @anchors ||= {}
+          @anchors
         end
 
         def visit_alias(node)
