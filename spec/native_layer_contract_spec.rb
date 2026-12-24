@@ -254,6 +254,12 @@ RSpec.describe "the native-layer contract" do
 
     it "the gnu platform matches a glibc runtime and never a musl one" do
       gnu = Gem::Platform.new("x86_64-linux-gnu")
+      # RubyGems 3.2 (Ruby 3.0) strips the gnu suffix at parse time
+      # (its linux regex is /linux-?((?!gnu)\w+)?/) and so treats the
+      # gnu platform as versionless — the libc-aware matching is
+      # RubyGems 3.3+ (Ruby 3.1 and newer), which every native bundle
+      # target (SUPPORTED_MINORS 3.3+) ships.
+      skip "RubyGems #{Gem::VERSION} strips the gnu libc platform version" unless gnu.version == "gnu"
       expect(gnu =~ Gem::Platform.new("x86_64-linux")).to be_truthy
       expect(gnu =~ Gem::Platform.new("x86_64-linux-musl")).to be_falsy
       arm = Gem::Platform.new("arm-linux-gnueabihf")
