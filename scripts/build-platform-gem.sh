@@ -292,9 +292,18 @@ fi
 # (darwin-25) and friends fell to the DLL-less pure-ruby gem
 # (yeptris-ruby#125). The ABI floor is pinned by the build's
 # MACOS_DEPLOYMENT_TARGET, not the platform tag.
+# Linux glibc: stamp the libc explicitly (-linux-gnu / -linux-gnueabihf)
+# — a versionless linux platform matches musl hosts too (the
+# Gem::Platform#=== linux wildcard), so bundler on Alpine could resolve
+# the glibc gem over the musl one. The musl legs keep their -musl tag.
 PLATFORM="$(ruby -e '
   p = Gem::Platform.local
-  p.version = nil if p.os == "darwin"
+  if p.os == "darwin"
+    p.version = nil
+  elsif p.os == "linux" && !p.version.to_s.include?("musl")
+    v = p.version.to_s
+    p.version = v.start_with?("gnu") ? v : "gnu" + v
+  end
   print p.to_s
 ')"
 GEMFILE="$(ruby -e '
@@ -303,6 +312,9 @@ GEMFILE="$(ruby -e '
   spec.platform = Gem::Platform.local
   if spec.platform.os == "darwin"
     spec.platform = Gem::Platform.new([spec.platform.cpu, "darwin"])
+  elsif spec.platform.os == "linux" && !spec.platform.version.to_s.include?("musl")
+    v = spec.platform.version.to_s
+    spec.platform = Gem::Platform.new([spec.platform.cpu, "linux", v.start_with?("gnu") ? v : "gnu" + v])
   end
   # the vendor tree (engine binary) + the per-minor bundles ride the
   # lib/** glob — no gem-root binaries (the contract migrated the

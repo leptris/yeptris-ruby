@@ -925,7 +925,12 @@ jobs:
           VERSION=$(sed -n 's/.*VERSION = "\(.*\)".*/\1/p' lib/yeptris.rb | head -1)
           [ -n "$VERSION" ] || { echo "::error::cannot read Yeptris::VERSION"; exit 1; }
           missing=""
-          for p in aarch64-linux aarch64-linux-musl aarch64-mingw-ucrt                    arm-linux-eabihf arm-linux-musleabihf arm64-darwin                    powerpc64le-linux riscv64-linux-gnu ruby s390x-linux                    x64-mingw-ucrt x64-mingw32 x86_64-darwin x86_64-linux                    x86_64-linux-musl; do
+          for p in \
+            aarch64-linux-gnu aarch64-linux-musl aarch64-mingw-ucrt \
+            arm-linux-gnueabihf arm-linux-musleabihf arm64-darwin \
+            powerpc64le-linux-gnu riscv64-linux-gnu ruby s390x-linux-gnu \
+            x64-mingw-ucrt x64-mingw32 x86_64-darwin x86_64-linux-gnu \
+            x86_64-linux-musl; do
             if [ "$p" = "ruby" ]; then f="yeptris-${VERSION}.gem"; else f="yeptris-${VERSION}-${p}.gem"; fi
             find pkg -name "$f" | grep -q . || missing="$missing $f"
           done
