@@ -309,13 +309,19 @@ PLATFORM="$(ruby -e '
 GEMFILE="$(ruby -e '
   require "rubygems/package"
   spec = Gem::Specification.load("yeptris.gemspec")
-  spec.platform = Gem::Platform.local
-  if spec.platform.os == "darwin"
-    spec.platform = Gem::Platform.new([spec.platform.cpu, "darwin"])
-  elsif spec.platform.os == "linux" && !spec.platform.version.to_s.include?("musl")
-    v = spec.platform.version.to_s
-    spec.platform = Gem::Platform.new([spec.platform.cpu, "linux", v.start_with?("gnu") ? v : "gnu" + v])
+  # ONE platform assignment: RubyGems <= 3.5 keeps the FIRST assigned
+  # platform as @original_platform and serializes that into the gem
+  # metadata (the file name follows the new platform) — a second
+  # assignment left the metadata with the unmodified local platform
+  # (a -linux-gnu-named 0.6.119.1 gem registered as x86_64-linux).
+  p = Gem::Platform.local
+  if p.os == "darwin"
+    p = Gem::Platform.new([p.cpu, "darwin"])
+  elsif p.os == "linux" && !p.version.to_s.include?("musl")
+    v = p.version.to_s
+    p = Gem::Platform.new([p.cpu, "linux", v.start_with?("gnu") ? v : "gnu" + v])
   end
+  spec.platform = p
   # the vendor tree (engine binary) + the per-minor bundles ride the
   # lib/** glob — no gem-root binaries (the contract migrated the
   # flat gem-root layout away)
