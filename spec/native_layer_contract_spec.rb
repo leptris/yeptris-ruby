@@ -250,6 +250,13 @@ RSpec.describe "the native-layer contract" do
       # must stamp -linux-gnu / -linux-gnueabihf; musl legs keep -musl.
       expect(script).to include('!p.version.to_s.include?("musl")')
       expect(script).to include('v.start_with?("gnu") ? v : "gnu" + v')
+      # ONE platform assignment: RubyGems <= 3.5 serializes the FIRST
+      # assigned platform (@original_platform) into the gem metadata,
+      # so a second spec.platform= left the metadata with the
+      # unmodified local platform (0.6.119.1's -linux-gnu-named gems
+      # registered as x86_64-linux / aarch64-linux / s390x-linux).
+      expect(script).to include("spec.platform = p")
+      expect(script).not_to include("spec.platform = Gem::Platform.local")
     end
 
     it "the gnu platform matches a glibc runtime and never a musl one" do
