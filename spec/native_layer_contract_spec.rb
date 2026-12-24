@@ -238,4 +238,35 @@ RSpec.describe "the native-layer contract" do
       expect(File.exist?(old)).to be(false)
     end
   end
+
+  describe "the linux gnu platform tags (musl resolution)" do
+    let(:script) { File.read(File.expand_path("../scripts/build-platform-gem.sh", __dir__)) }
+    let(:workflow) { File.read(File.expand_path("../.github/workflows/release.yml", __dir__)) }
+
+    it "stamps glibc linux builds with an explicit gnu libc version" do
+      # a versionless linux platform (x86_64-linux) matches musl hosts
+      # too (the Gem::Platform#=== linux wildcard), so Alpine's bundler
+      # could resolve the glibc gem over the musl one. The gnu build
+      # must stamp -linux-gnu / -linux-gnueabihf; musl legs keep -musl.
+      expect(script).to include('!p.version.to_s.include?("musl")')
+      expect(script).to include('v.start_with?("gnu") ? v : "gnu" + v')
+    end
+
+    it "the gnu platform matches a glibc runtime and never a musl one" do
+      gnu = Gem::Platform.new("x86_64-linux-gnu")
+      expect(gnu =~ Gem::Platform.new("x86_64-linux")).to be_truthy
+      expect(gnu =~ Gem::Platform.new("x86_64-linux-musl")).to be_falsy
+      arm = Gem::Platform.new("arm-linux-gnueabihf")
+      expect(arm =~ Gem::Platform.new("arm-linux-gnueabihf")).to be_truthy
+      expect(arm =~ Gem::Platform.new("arm-linux-musleabihf")).to be_falsy
+    end
+
+    it "lists the gnu platform names in the release completeness gate" do
+      %w[aarch64-linux-gnu arm-linux-gnueabihf powerpc64le-linux-gnu
+         riscv64-linux-gnu s390x-linux-gnu x86_64-linux-gnu].each do |p|
+        expect(workflow).to include(p)
+      end
+      expect(workflow).not_to include("arm-linux-eabihf")
+    end
+  end
 end
