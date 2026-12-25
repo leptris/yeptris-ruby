@@ -25,10 +25,14 @@ jobs:
       - id: m
         run: |
           if [ "${{ github.event_name }}" = "push" ]; then
-            echo 'matrix={"include":[{"os":"ubuntu-latest","ruby":"3.4"},{"os":"macos-latest","ruby":"3.4"},{"os":"ubuntu-latest","ruby":"3.0"},{"os":"windows-latest","ruby":"3.3"},{"os":"windows-latest","ruby":"3.4"},{"os":"windows-latest","ruby":"4.0"},{"os":"macos-15-intel","ruby":"3.4"},{"os":"ubuntu-latest","ruby":"3.3"},{"os":"ubuntu-latest","ruby":"4.0"},{"os":"ubuntu-24.04-arm","ruby":"3.4"},{"os":"windows-11-arm","ruby":"3.4"},{"os":"ubuntu-latest","ruby":"3.1"},{"os":"ubuntu-latest","ruby":"3.2"},{"os":"ubuntu-latest","ruby":"3.4","c_main":true}]}' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"os":"ubuntu-latest","ruby":"3.4"},{"os":"macos-latest","ruby":"3.4"},{"os":"ubuntu-latest","ruby":"3.0"},{"os":"windows-latest","ruby":"3.3"},{"os":"windows-latest","ruby":"3.4"},{"os":"windows-latest","ruby":"4.0"},{"os":"macos-15-intel","ruby":"3.4"},{"os":"ubuntu-latest","ruby":"3.3"},{"os":"ubuntu-latest","ruby":"4.0"},{"os":"ubuntu-latest","ruby":"4.1"},{"os":"ubuntu-24.04-arm","ruby":"3.4"},{"os":"ubuntu-24.04-arm","ruby":"4.1"},{"os":"macos-latest","ruby":"4.1"},{"os":"macos-15-intel","ruby":"4.1"},{"os":"windows-11-arm","ruby":"3.4"},{"os":"ubuntu-latest","ruby":"3.1"},{"os":"ubuntu-latest","ruby":"3.2"},{"os":"ubuntu-latest","ruby":"3.4","c_main":true}]}' >> "$GITHUB_OUTPUT"
           else
-            echo 'matrix={"include":[{"os":"ubuntu-latest","ruby":"3.4"},{"os":"macos-latest","ruby":"3.4"},{"os":"ubuntu-latest","ruby":"3.0"},{"os":"windows-latest","ruby":"3.4"},{"os":"ubuntu-24.04-arm","ruby":"3.4"},{"os":"windows-11-arm","ruby":"3.4"}]}' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"os":"ubuntu-latest","ruby":"3.4"},{"os":"macos-latest","ruby":"3.4"},{"os":"ubuntu-latest","ruby":"3.0"},{"os":"windows-latest","ruby":"3.4"},{"os":"ubuntu-24.04-arm","ruby":"3.4"},{"os":"windows-11-arm","ruby":"3.4"},{"os":"ubuntu-latest","ruby":"4.1"},{"os":"macos-latest","ruby":"4.1"},{"os":"ubuntu-24.04-arm","ruby":"4.1"}]}' >> "$GITHUB_OUTPUT"
           fi
+          # NOTE: Ruby 4.1 has no Windows build in ruby/setup-ruby yet
+          # ("Unknown version 4.1 for ruby on windows-2025"), so no
+          # windows-latest / windows-11-arm 4.1 leg exists; add both when
+          # it ships.
 
   spec:
     needs: spec-matrix
