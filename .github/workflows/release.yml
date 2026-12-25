@@ -54,7 +54,7 @@ jobs:
         with:
           token: ${{ secrets.RELEASE_TOKEN || github.token }}
 
-      - uses: ruby/setup-ruby@master
+      - uses: ruby/setup-ruby@v1
         with:
           ruby-version: '3.3'
 
@@ -271,7 +271,7 @@ jobs:
       # pair added here. Grow both together.
       - name: Per-minor native 3.3 (non-Windows)
         if: runner.os != 'Windows'
-        uses: ruby/setup-ruby@master
+        uses: ruby/setup-ruby@v1
         with:
           ruby-version: '3.3'
           bundler-cache: false
@@ -281,7 +281,7 @@ jobs:
         run: cd "$YEP_RUBYREPO" && ruby ext/build_native_per_minor.rb
       - name: Per-minor native 3.4 (non-Windows)
         if: runner.os != 'Windows'
-        uses: ruby/setup-ruby@master
+        uses: ruby/setup-ruby@v1
         with:
           ruby-version: '3.4'
           bundler-cache: false
@@ -291,7 +291,7 @@ jobs:
         run: cd "$YEP_RUBYREPO" && ruby ext/build_native_per_minor.rb
       - name: Per-minor native 4.0 (non-Windows)
         if: runner.os != 'Windows'
-        uses: ruby/setup-ruby@master
+        uses: ruby/setup-ruby@v1
         with:
           ruby-version: '4.0'
           bundler-cache: false
@@ -307,7 +307,7 @@ jobs:
       # ships; the per-minor publish gate covers the linux variants).
       - name: Per-minor native 4.1 (non-Windows)
         if: runner.os != 'Windows'
-        uses: ruby/setup-ruby@master
+        uses: ruby/setup-ruby@v1
         with:
           ruby-version: '4.1'
           bundler-cache: false
@@ -350,7 +350,7 @@ jobs:
 
       - name: Per-minor native DLL 3.3 (Windows)
         if: runner.os == 'Windows' && (matrix.ruby-version || '3.3') != '3.3' && (matrix.ruby-version || '3.3') != '3.0' && matrix.os != 'windows-11-arm'
-        uses: ruby/setup-ruby@master
+        uses: ruby/setup-ruby@v1
         with:
           ruby-version: '3.3'
           bundler-cache: false
@@ -361,7 +361,7 @@ jobs:
         run: cd "$YEP_RUBYREPO" && ruby ext/build_native_per_minor.rb
       - name: Per-minor native DLL 3.4 (Windows)
         if: runner.os == 'Windows' && (matrix.ruby-version || '3.3') != '3.4' && (matrix.ruby-version || '3.3') != '3.0'
-        uses: ruby/setup-ruby@master
+        uses: ruby/setup-ruby@v1
         with:
           ruby-version: '3.4'
           bundler-cache: false
@@ -372,7 +372,7 @@ jobs:
         run: cd "$YEP_RUBYREPO" && ruby ext/build_native_per_minor.rb
       - name: Per-minor native DLL 4.0 (Windows)
         if: runner.os == 'Windows' && (matrix.ruby-version || '3.3') != '4.0' && (matrix.ruby-version || '3.3') != '3.0'
-        uses: ruby/setup-ruby@master
+        uses: ruby/setup-ruby@v1
         with:
           ruby-version: '4.0'
           bundler-cache: false
@@ -382,7 +382,7 @@ jobs:
         shell: bash
         run: cd "$YEP_RUBYREPO" && ruby ext/build_native_per_minor.rb
 
-      - uses: ruby/setup-ruby@master
+      - uses: ruby/setup-ruby@v1
         with:
           ruby-version: "${{ matrix.ruby-version || '3.3' }}"
 
@@ -788,7 +788,7 @@ jobs:
         with:
           ref: ${{ needs.bump.outputs.sha || github.ref }}
 
-      - uses: ruby/setup-ruby@master
+      - uses: ruby/setup-ruby@v1
         with:
           ruby-version: '3.3'
           bundler-cache: false
@@ -836,7 +836,7 @@ jobs:
         with:
           ref: ${{ needs.bump.outputs.sha || github.ref }}
 
-      - uses: ruby/setup-ruby@master
+      - uses: ruby/setup-ruby@v1
         with:
           ruby-version: '3.3'
 
