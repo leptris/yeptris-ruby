@@ -34,6 +34,32 @@ ext_dir = File.join(root, "ext", "yeptris_native")
 minor = RUBY_VERSION[/\A\d+\.\d+/].tr(".", "_")
 windows = RbConfig::CONFIG["host_os"] =~ /mingw|mswin/
 
+# A released minor's bundle must come from a released interpreter
+# (leptris-ruby#763/#766, the org native-layer pattern). A prerelease
+# Ruby is a different build than the final even where the ABI number
+# matches — the 4.1 bundles in 0.6.119.4 were compiled by
+# 4.1.0-preview2 — and the bundle records nothing about which one
+# built it, so the only place the distinction can be enforced is here,
+# before the compile.
+#
+# RUBY_VERSION is NOT the prerelease signal: a 4.1.0preview2 build
+# reports RUBY_VERSION "4.1.0" exactly like the final; the marker
+# lives in RUBY_DESCRIPTION ("ruby 4.1.0preview2 (...)") and in
+# RUBY_PATCHLEVEL, which is -1 on a prerelease and >= 0 on a release.
+#
+# A lane that deliberately exercises a prerelease interpreter opts in
+# with YEPTRIS_PRERELEASE_RUBY=1; the release train never sets it.
+prerelease_ruby =
+  RUBY_PATCHLEVEL.negative? ||
+  RUBY_DESCRIPTION.match?(/(?:preview|rc)\d*/)
+if prerelease_ruby && ENV["YEPTRIS_PRERELEASE_RUBY"] != "1"
+  abort "refusing to build the native_#{minor} bundle with the " \
+        "prerelease interpreter #{RUBY_DESCRIPTION}: a platform gem's " \
+        "bundle for a released minor must be built by that minor's " \
+        "released Ruby. Set YEPTRIS_PRERELEASE_RUBY=1 for a lane that " \
+        "only probes a prerelease toolchain."
+end
+
 Dir.chdir(ext_dir) do
   system(RbConfig.ruby, "extconf.rb") or abort "extconf failed under #{RUBY_VERSION}"
   # mkmf's link binds the CURRENT Ruby's runtime DLL — exactly
