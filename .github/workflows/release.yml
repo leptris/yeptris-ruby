@@ -299,6 +299,19 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: cd "$YEP_RUBYREPO" && ruby ext/build_native_per_minor.rb
+      # 4.1: ruby/setup-ruby has linux + macOS builds (no Windows build
+      # yet — the Windows cells stay on the 3.3/3.4/4.0 DLL ladder and
+      # the FFI fallback serves 4.1 there).
+      - name: Per-minor native 4.1 (non-Windows)
+        if: runner.os != 'Windows'
+        uses: ruby/setup-ruby@master
+        with:
+          ruby-version: '4.1'
+          bundler-cache: false
+      - name: Build native 4.1 (non-Windows)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: cd "$YEP_RUBYREPO" && ruby ext/build_native_per_minor.rb
 
       - name: Build the per-minor native DLLs (Windows)
         if: runner.os == 'Windows'
@@ -517,8 +530,15 @@ jobs:
           # ruby#399: the minor list is SUPPORTED_MINORS (the repo
           # SSOT) — never a literal here.
           for minor in $(cat SUPPORTED_MINORS); do
+            # 4.1 GA: docker-library publishes the stable 4.1-* tags
+            # later; the rc image is the same 4.1 ABI (the leptris-ruby
+            # release.yml pattern).
+            case "${minor}" in
+              4.1) image='ruby:4.1-rc-alpine' ;;
+              *)   image="ruby:${minor}-alpine" ;;
+            esac
             docker run --rm -v "$RUNNER_TEMP/pgem:/pgem" \
-              "ruby:${minor}-alpine" sh -c '
+              "${image}" sh -c '
               set -eux
               apk add --no-cache build-base bash git make
               cd /pgem/yeptris-ruby
@@ -687,6 +707,11 @@ jobs:
                 setup="apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git"
                 ;;
             esac
+            # 4.1 GA: no stable ruby:4.1-* tags on Docker Hub yet; the
+            # rc image is the same 4.1 ABI.
+            if [ "$minor" = "4.1" ]; then
+              img="${img/ruby:4.1-/ruby:4.1-rc-}"
+            fi
             docker run --rm --platform "${{ matrix.platform }}" \
               -v "$RUNNER_TEMP:/work" -w /work \
               "$img" sh -c "
