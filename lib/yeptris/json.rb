@@ -43,7 +43,13 @@ module Yeptris
     # keys) genuinely carry duplicates, and rejecting them breaks the fetch
     # rather than flagging the data (relaton/relaton#413, the ask in
     # yeptris-ruby#335). Default stays the json-gem-parity strictness.
-    def load(source, allow_duplicate_key: false)
+    #
+    # strict_duplicate_keys: opts INTO the refusal regardless of the
+    # resolved json gem — for contracts that require it in their own
+    # right (RFC 8785 JCS / I-JSON refuses duplicate names, whatever
+    # JSON.parse does: moxml/canon#389, the ask in yeptris-ruby#500).
+    # allow_duplicate_key wins when both are given.
+    def load(source, allow_duplicate_key: false, strict_duplicate_keys: false)
       # The native face takes the String itself, so a String source pays
       # nothing for the input coercion or the strictness computation
       # below — on the 142-byte lane that pair was a sixth of the whole
@@ -53,7 +59,8 @@ module Yeptris
       # (json_parity_spec).
       if String === source
         begin
-          return ::Yeptris::Native.load_json(source, !allow_duplicate_key && STRICT_DUPLICATE_KEYS)
+          strict = !allow_duplicate_key && (strict_duplicate_keys || STRICT_DUPLICATE_KEYS)
+          return ::Yeptris::Native.load_json(source, strict)
         rescue ::Yeptris::ParseError => e
           raise ParseError, e.message
         rescue NameError => e
@@ -62,7 +69,7 @@ module Yeptris
           raise if e.name != :Native
         end
       end
-      strict = STRICT_DUPLICATE_KEYS && !allow_duplicate_key
+      strict = (STRICT_DUPLICATE_KEYS || strict_duplicate_keys) && !allow_duplicate_key
       source = ::Yeptris.read_input(source)
       source = source.to_s
       if defined?(::Yeptris::Native)
