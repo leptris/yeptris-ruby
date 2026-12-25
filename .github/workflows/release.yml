@@ -300,6 +300,22 @@ jobs:
         shell: bash
         run: cd "$YEP_RUBYREPO" && ruby ext/build_native_per_minor.rb
 
+      # Ruby 4.1 joins the per-minor contract (leptris-ruby#754's
+      # pattern): setup-ruby resolves 4.1 on Linux/macOS. Windows has
+      # no Ruby 4.1 build in setup-ruby yet, so the Windows gems carry
+      # no native_4_1 (4.1 Windows hosts ride the FFI ladder until it
+      # ships; the per-minor publish gate covers the linux variants).
+      - name: Per-minor native 4.1 (non-Windows)
+        if: runner.os != 'Windows'
+        uses: ruby/setup-ruby@master
+        with:
+          ruby-version: '4.1'
+          bundler-cache: false
+      - name: Build native 4.1 (non-Windows)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: cd "$YEP_RUBYREPO" && ruby ext/build_native_per_minor.rb
+
       - name: Build the per-minor native DLLs (Windows)
         if: runner.os == 'Windows'
         shell: bash
@@ -517,8 +533,15 @@ jobs:
           # ruby#399: the minor list is SUPPORTED_MINORS (the repo
           # SSOT) — never a literal here.
           for minor in $(cat SUPPORTED_MINORS); do
+            # Ruby 4.1: docker-library publishes no stable ruby:4.1-*
+            # tags yet (4.1.0 landed 2026-12-25; 4.1-rc-* is the same
+            # 4.1 ABI) — map it to the rc tag (leptris-ruby#755).
+            case "$minor" in
+              4.1) img="ruby:4.1-rc-alpine" ;;
+              *)   img="ruby:${minor}-alpine" ;;
+            esac
             docker run --rm -v "$RUNNER_TEMP/pgem:/pgem" \
-              "ruby:${minor}-alpine" sh -c '
+              "$img" sh -c '
               set -eux
               apk add --no-cache build-base bash git make
               cd /pgem/yeptris-ruby
@@ -673,9 +696,15 @@ jobs:
           MINORS="${DECLARED_MINORS:-$(cat SUPPORTED_MINORS)}"
           WS="/work/pgem-${{ matrix.name }}"
           for minor in $MINORS; do
+            # Ruby 4.1: no stable ruby:4.1-* docker tags yet — the rc
+            # images carry the same 4.1 ABI (leptris-ruby#755).
+            case "$minor" in
+              4.1) tag="4.1-rc" ;;
+              *)   tag="$minor" ;;
+            esac
             case "${{ matrix.image }}" in
               *alpine*)
-                img="ruby:${minor}-alpine"
+                img="ruby:${tag}-alpine"
                 setup="apk add --no-cache build-base bash git make"
                 ;;
               debian:*)
@@ -683,7 +712,7 @@ jobs:
                 setup="${{ matrix.setup }}"
                 ;;
               *)
-                img="ruby:${minor}-bookworm"
+                img="ruby:${tag}-bookworm"
                 setup="apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git"
                 ;;
             esac

@@ -189,6 +189,11 @@ falls back to the FFI ladder — the gem installs without compiling,
 and a bundle built by any other minor is never attempted (the
 wrong-ABI guard).
 
+Platform gems ship one bundle per supported minor (`SUPPORTED_MINORS`:
+3.3, 3.4, 4.0, 4.1). Windows has no 4.1 bundle yet (ruby/setup-ruby
+ships no Windows 4.1 build) — Ruby 4.1 on Windows rides the FFI ladder
+until it lands.
+
 == Shipped beyond the original plan
 
 * **Ractor support** — the public surface works inside non-main
