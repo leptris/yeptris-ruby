@@ -308,7 +308,14 @@ RSpec.describe "the native-layer contract" do
     it "names every platform canonically (RubyGems-canonical spellings)" do
       expect(supported.platforms).not_to be_empty
       supported.platforms.each do |p|
-        expect(Gem::Platform.new(p).to_s).to eq(p)
+        parsed = Gem::Platform.new(p).to_s
+        # RubyGems 3.2 (Ruby 3.0) strips a -gnu suffix at parse time
+        # (its linux regex is /linux-?((?!gnu)\w+)?/); the libc-aware
+        # parsing is RubyGems 3.3+ (the guard in the gnu-platform
+        # example below). Both spellings name the same host.
+        allowed = [p]
+        allowed << p.sub(/-gnu\z/, "") if p.end_with?("-linux-gnu")
+        expect(allowed).to include(parsed), "#{p.inspect} parsed as #{parsed.inspect}"
       end
     end
 
