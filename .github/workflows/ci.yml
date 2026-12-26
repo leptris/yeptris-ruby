@@ -26,15 +26,21 @@ jobs:
       - id: m
         run: |
           if [ "${{ github.event_name }}" = "push" ]; then
-            echo 'matrix={"include":[{"os":"ubuntu-latest","ruby":"3.4"},{"os":"macos-latest","ruby":"3.4"},{"os":"ubuntu-latest","ruby":"3.0"},{"os":"windows-latest","ruby":"3.3"},{"os":"windows-latest","ruby":"3.4"},{"os":"windows-latest","ruby":"4.0"},{"os":"macos-15-intel","ruby":"3.4"},{"os":"ubuntu-latest","ruby":"3.3"},{"os":"ubuntu-latest","ruby":"4.0"},{"os":"ubuntu-latest","ruby":"4.1"},{"os":"macos-latest","ruby":"4.1"},{"os":"ubuntu-24.04-arm","ruby":"4.1"},{"os":"ubuntu-24.04-arm","ruby":"3.4"},{"os":"windows-11-arm","ruby":"3.4"},{"os":"ubuntu-latest","ruby":"3.1"},{"os":"ubuntu-latest","ruby":"3.2"},{"os":"ubuntu-latest","ruby":"3.4","c_main":true}]}' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"os":"ubuntu-latest","ruby":"3.4"},{"os":"macos-latest","ruby":"3.4"},{"os":"ubuntu-latest","ruby":"3.0"},{"os":"windows-latest","ruby":"3.3"},{"os":"windows-latest","ruby":"3.4"},{"os":"windows-latest","ruby":"4.0"},{"os":"windows-latest","ruby":"mswin-4.1"},{"os":"macos-15-intel","ruby":"3.4"},{"os":"ubuntu-latest","ruby":"3.3"},{"os":"ubuntu-latest","ruby":"4.0"},{"os":"ubuntu-latest","ruby":"4.1"},{"os":"macos-latest","ruby":"4.1"},{"os":"ubuntu-24.04-arm","ruby":"4.1"},{"os":"ubuntu-24.04-arm","ruby":"3.4"},{"os":"windows-11-arm","ruby":"3.4"},{"os":"windows-11-arm","ruby":"mswin-4.1"},{"os":"ubuntu-latest","ruby":"3.1"},{"os":"ubuntu-latest","ruby":"3.2"},{"os":"ubuntu-latest","ruby":"3.4","c_main":true}]}' >> "$GITHUB_OUTPUT"
           else
-            echo 'matrix={"include":[{"os":"ubuntu-latest","ruby":"3.4"},{"os":"macos-latest","ruby":"3.4"},{"os":"ubuntu-latest","ruby":"3.0"},{"os":"ubuntu-latest","ruby":"4.1"},{"os":"windows-latest","ruby":"3.4"},{"os":"ubuntu-24.04-arm","ruby":"3.4"},{"os":"windows-11-arm","ruby":"3.4"}]}' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"os":"ubuntu-latest","ruby":"3.4"},{"os":"macos-latest","ruby":"3.4"},{"os":"ubuntu-latest","ruby":"3.0"},{"os":"ubuntu-latest","ruby":"4.1"},{"os":"windows-latest","ruby":"3.4"},{"os":"windows-latest","ruby":"mswin-4.1"},{"os":"ubuntu-24.04-arm","ruby":"3.4"},{"os":"windows-11-arm","ruby":"3.4"}]}' >> "$GITHUB_OUTPUT"
           fi
 
   spec:
     needs: spec-matrix
     name: Spec on ${{ matrix.os }}${{ matrix.c_main && ' (C main)' || '' }}
     runs-on: ${{ matrix.os }}
+    # Ruby 4.1 on Windows is the MSVC build (setup-ruby `mswin-4.1`;
+    # the mingw-ucrt platform gems cannot carry a 4.1 native bundle).
+    # ffi's prebuilt platform gems cap at < 4.1.dev — build ffi from
+    # source (the ruby-platform gem) on that leg.
+    env:
+      BUNDLE_FORCE_RUBY_PLATFORM: ${{ matrix.ruby == 'mswin-4.1' && 'true' || '' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.spec-matrix.outputs.matrix) }}

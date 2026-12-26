@@ -2,6 +2,21 @@
 # across the surfaces users touch first: YAML load, datetime mapping,
 # the Psych drop-in (the process-wide surface — #318's amplifier), and
 # JSON load. Fails loudly on any missing-constant/packaging skew.
+#
+# The shared pre-publish verify harness (leptris/.github
+# native_install_smoke.sh) installs the assembled .gem with
+# `gem install --local --force` — no dependency resolution — so the
+# runtime dependency (ffi) may be absent on a fresh ruby. Fetch it
+# before requiring yeptris (the same pattern as the json install
+# below).
+begin
+  require "ffi"
+rescue LoadError
+  ok = system("gem", "install", "ffi", "--no-document", "--conservative")
+  abort "yeptris smoke: cannot install the ffi runtime dependency" unless ok
+  Gem::Specification.reset
+  require "ffi"
+end
 require "yeptris"
 require "yeptris/psych/drop_in"
 require "date"
@@ -67,4 +82,16 @@ if yep_dup != stdlib_dup
        "yeptris=#{Gem.loaded_specs['yeptris']&.version}"
   raise "duplicate-key verdict drift: stdlib=#{stdlib_dup.inspect} yeptris=#{yep_dup.inspect}"
 end
+# A platform gem carries its per-minor native bundle: THIS ruby's
+# bundle must activate — a silent fallback would ship the perf win
+# dead (the yeptris-ruby #157 class). The source gem compiles its
+# bundle at install when a toolchain is present (absent is its
+# documented FFI fallback).
+loaded = Gem.loaded_specs["yeptris"]
+if loaded && loaded.platform.to_s != "ruby" &&
+   !(defined?(Yeptris::Native) && Yeptris::Native.respond_to?(:load_json))
+  abort "yeptris smoke: the native materializer did not ride on " \
+        "ruby #{RUBY_VERSION} (#{loaded.full_name}) — the FFI ladder took the load"
+end
+
 puts "PUBLISHED GEM OK #{RUBY_VERSION} #{RUBY_PLATFORM} yeptris=#{Yeptris::VERSION}"

@@ -189,10 +189,14 @@ falls back to the FFI ladder — the gem installs without compiling,
 and a bundle built by any other minor is never attempted (the
 wrong-ABI guard).
 
-Platform gems ship one bundle per supported minor (`SUPPORTED_MINORS`:
-3.3, 3.4, 4.0, 4.1). Windows has no 4.1 bundle yet (ruby/setup-ruby
-ships no Windows 4.1 build) — Ruby 4.1 on Windows rides the FFI ladder
-until it lands.
+Platform gems ship one bundle per supported minor, declared per
+platform in `lib/yeptris/supported.rb` (the release SSOT: default
+3.3, 3.4, 4.0, 4.1; s390x builds 3.2 only, riscv64 3.3 only, windows
+ucrt 3.3–4.0 and the legacy x64-mingw32 3.0). Windows has no 4.1
+native bundle yet: Ruby 4.1 on Windows is the MSVC `mswin` build, a
+different ABI from the mingw-ucrt platform gems — Ruby 4.1 on Windows
+rides the FFI ladder until a ucrt build lands (CI still runs an
+`mswin-4.1` leg).
 
 == Shipped beyond the original plan
 
@@ -239,5 +243,7 @@ until it lands.
    `Yeptris::Psych::DisallowedClass`; alias use without `aliases:
    true` raises `Yeptris::Psych::AliasesError`.
 * Lockstep versioning with the C library
-  (`{c-semver}.{gem-patch}`); releases published from the C repo's
-  workflow through the RubyGems trusted publisher.
+  (`{c-semver}.{gem-patch}`); releases run through the org's shared
+  native-gem-release workflow (this repo's `release.yml` is a thin
+  caller in `leptris/.github`) and publish through the RubyGems
+  trusted publisher.

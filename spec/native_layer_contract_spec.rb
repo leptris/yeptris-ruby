@@ -274,12 +274,96 @@ RSpec.describe "the native-layer contract" do
       expect(arm =~ Gem::Platform.new("arm-linux-musleabihf")).to be_falsy
     end
 
-    it "lists the gnu platform names in the release completeness gate" do
-      %w[aarch64-linux-gnu arm-linux-gnueabihf powerpc64le-linux-gnu
+    it "lists the canonical gnu platform names in the release SSOT (never a workflow)" do
+      %w[aarch64-linux-gnu arm-linux-gnu powerpc64le-linux-gnu
          riscv64-linux-gnu s390x-linux-gnu x86_64-linux-gnu].each do |p|
-        expect(workflow).to include(p)
+        expect(Yeptris::Supported.platforms).to include(p)
       end
-      expect(workflow).not_to include("arm-linux-eabihf")
+      expect(Yeptris::Supported.platforms).not_to include("arm-linux-eabihf")
+      expect(Yeptris::Supported.platforms).not_to include("ppc64le-linux-gnu")
+      # the thin caller inlines no platform list (leptris/.github issue #1)
+      %w[aarch64-linux-gnu arm-linux-gnu powerpc64le-linux-gnu
+         riscv64-linux-gnu s390x-linux-gnu x86_64-linux-gnu arm-linux-eabihf].each do |p|
+        expect(workflow).not_to include(p)
+      end
+    end
+  end
+
+  describe "the release SSOT (lib/yeptris/supported.rb)" do
+    let(:supported) { Yeptris::Supported }
+    let(:root) { File.expand_path("..", __dir__) }
+    let(:rake) { File.read(File.expand_path("../rakelib/native.rake", __dir__)) }
+
+    it "loads standalone with no gem dependencies" do
+      require "open3"
+      out, st = Open3.capture2e(
+        RbConfig.ruby, "-I", File.join(root, "lib"),
+        "-ryeptris/supported", "-e",
+        'print Yeptris::Supported.platforms.length, " ", Yeptris::Supported.glibc_floor_for("x86_64-linux-gnu")'
+      )
+      expect(st).to be_success, out
+      expect(out).to eq("#{supported.platforms.length} 17")
+    end
+
+    it "names every platform canonically (RubyGems-canonical spellings)" do
+      expect(supported.platforms).not_to be_empty
+      supported.platforms.each do |p|
+        expect(Gem::Platform.new(p).to_s).to eq(p)
+      end
+    end
+
+    it "gives every platform a non-empty minor set and a full minors_map" do
+      supported.platforms.each do |p|
+        expect(supported.minors_for(p)).not_to be_empty
+        expect(supported.minors_for(p)).to all(match(/\A\d+\.\d+\z/))
+      end
+      entries = supported.minors_map.split
+      expect(entries.length).to eq(supported.platforms.length)
+      entries.each do |entry|
+        plat, minors = entry.split(":")
+        expect(supported.platforms).to include(plat)
+        expect(minors.split("_")).to eq(supported.minors_for(plat))
+      end
+    end
+
+    it "keeps the documented per-platform policy" do
+      expect(supported.minors_for("s390x-linux-gnu")).to eq(%w[3.2])
+      expect(supported.minors_for("riscv64-linux-gnu")).to eq(%w[3.3])
+      expect(supported.minors_for("x64-mingw32")).to eq(%w[3.0])
+      expect(supported.minors_for("x64-mingw-ucrt")).to eq(%w[3.3 3.4 4.0])
+      expect(supported.minors_for("aarch64-mingw-ucrt")).to eq(%w[3.4 4.0])
+      expect(supported.minors_for("x86_64-linux-gnu")).to eq(%w[3.3 3.4 4.0 4.1])
+    end
+
+    it "declares the documented Windows 4.1 decision (no ucrt 4.1 bundle)" do
+      %w[x64-mingw32 x64-mingw-ucrt aarch64-mingw-ucrt].each do |p|
+        expect(supported.minors_for(p)).not_to include("4.1")
+      end
+    end
+
+    it "declares glibc floors only for the gnu platforms" do
+      expect(supported.glibc_floor_for("x86_64-linux-gnu")).to eq(17)
+      expect(supported.glibc_floor_for("aarch64-linux-gnu")).to eq(17)
+      supported.platforms.each do |p|
+        floor = supported.glibc_floor_for(p)
+        next if floor.nil?
+
+        expect(floor).to be_a(Integer)
+        expect(p).to end_with("-linux-gnu")
+      end
+      expect(supported.glibc_floor_for("x86_64-linux-musl")).to be_nil
+      expect(supported.glibc_floor_for("arm64-darwin")).to be_nil
+    end
+
+    it "keeps the legacy SUPPORTED_MINORS file in step with DEFAULT_MINORS" do
+      file = File.read(File.join(root, "SUPPORTED_MINORS")).split
+      expect(file).to eq(Yeptris::Supported::DEFAULT_MINORS)
+    end
+
+    it "packs platform gems from the canonical platform argument, toolchain-free" do
+      expect(rake).to include("spec.platform = Gem::Platform.new(platform)")
+      expect(rake).to include("spec.extensions = []")
+      expect(rake).to include("spec.extensions = [\"ext/libyeptris/extconf.rb\", \"ext/yeptris_native/extconf.rb\"]")
     end
   end
 end
