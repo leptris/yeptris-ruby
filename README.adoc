@@ -173,6 +173,37 @@ ill-formed String raises on the walk first, as stdlib Psych does).
 The committed profile (`benchmark/json_profile.rb`) is the fair
 benchmark of record — any performance claim runs through it.
 
+=== CBOR (yeptris-ruby#514)
+
+The CBOR faces ride the same materializer:
+
+* `Yeptris::CBOR.load` decodes with the engine grammar and builds the
+  VALUE graph in the sink's callbacks, stack-built like the JSON
+  materializer (#473): every value stages on a value stack (the machine
+  stack, spilling into a TypedData buffer for wide containers) and each
+  container is built post-order from its members' run
+  (`rb_ary_new_from_values` / `rb_hash_new_capa` + one
+  `rb_hash_bulk_insert`), map keys through the per-parse fstring cache.
+  The objects are the previous sink's verbatim (interned frozen keys,
+  insertion order, the INT64_MIN text wart). The GC window follows the
+  same strategy knob as the JSON parse.
+* `Yeptris::CBOR.dump` walks the host tree in ONE C pass and writes the
+  engine's CBOR item bytes (minimal-width heads, preferred float
+  widths, the reserved diagnostic words, canonical maps sorted bytewise
+  on their encoded keys) straight into the result String — the JSON
+  dump face's mirror (#445). Shapes outside the plain data model (NaN,
+  invalid-bytes or named-encoding strings, nil/boolean keys, bignums
+  past int64, shared or cyclic containers, host objects) DECLINE to the
+  existing marshal/tree ladder, whose bytes and error classes are
+  unchanged. On the serialbench fixtures (142 B / 185 KB / 2.3 MB) the
+  walk runs 7-8x the marshal route (medium ~0.45 ms vs ~3.4 ms; large
+  ~7.4 ms vs ~60 ms; ruby 4.0.7 / darwin arm64, CPU time, interleaved
+  pairs) and the load sink 2x its predecessor (medium ~0.63 ms vs
+  ~1.27 ms — 1.9x the cbor gem's decode); the canonical walk lands
+  within ~1.4x the cbor gem's encoder on medium (the gem emits
+  insertion order), and the combined load+dump lane beats the gem
+  (~1.2x).
+
 === Building the native materializer (opt-in)
 
 ....

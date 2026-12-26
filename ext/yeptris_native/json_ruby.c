@@ -57,116 +57,14 @@
 /* The byte-lane helpers (inline/branch macros, the ctz, the 8-byte SWAR
  * filter for '"', '\\' and the C0 bytes), shared with the JSON writer. */
 #include "json_swar.h"
+#include "value_stack.h" /* the value-stack spill, shared with cbor_ruby.c */
 
-/* ---- the key cache -------------------------------------------------------
- * Open addressing over a bitmap-initialized table: only the bitmap is
- * cleared per parse (64 bytes — the previous direct-mapped table was
- * 24 KB of memset on EVERY call, a third of the 142-byte lane's time).
- * An entry carries the key's first min(8, len) bytes and its length
- * (the leptris nametab trick): a hit on a key of up to 8 bytes is two
- * integer compares and NOTHING else — no library call, no memcmp — and
- * a longer key proves its tail with one memcmp. So an equal key never
- * reaches the fstring table twice and an unequal key costs one compare.
- * Entries are fstrings — frozen, and never duplicated at the insert. */
-#define YEP_KC 512
-#define YEP_KC_PROBES 8
-#define YEP_KC_WORDS (YEP_KC / 64)
+/* the key cache (the struct, the open-addressed probe and the knob's
+ * enum live in key_cache.h — shared with the CBOR sink, cbor_ruby.c) */
+#include "key_cache.h"
+#include "gc_window.h" /* the shared pause window and the GC knob's enum */
 
-typedef struct {
-    uint64_t k8;
-    uint32_t len;
-    VALUE v;
-} kcent;
-
-typedef struct {
-    uint64_t used[YEP_KC_WORDS];
-    kcent e[YEP_KC];
-} kcache;
-
-/* min(8, sl) bytes of sp as an integer: zero-padded below 5 bytes, and
- * for 5..7 two overlapping 4-byte loads (an exact encoding of all the
- * bytes at that length). Never reads past sp + sl. */
-static JR_INLINE uint64_t yep_load8(const char* sp, size_t sl) {
-    if (sl >= 8) {
-        uint64_t k;
-        memcpy(&k, sp, 8);
-        return k;
-    }
-    if (sl >= 5) {
-        uint32_t lo, hi;
-        memcpy(&lo, sp, 4);
-        memcpy(&hi, sp + sl - 4, 4);
-        return (uint64_t)lo | ((uint64_t)hi << 32);
-    }
-    uint64_t k = 0;
-    for (size_t t = 0; t < sl; t++) {
-        k |= (uint64_t)(unsigned char)sp[t] << (8 * t);
-    }
-    return k;
-}
-
-static JR_INLINE int yep_kc_used(const kcache* c, uint32_t i) {
-    return (int)((c->used[i >> 6] >> (i & 63)) & 1u);
-}
-
-static JR_INLINE void yep_kc_set_used(kcache* c, uint32_t i) {
-    c->used[i >> 6] |= 1ull << (i & 63);
-}
-
-/* Insert (k8, sl, sp) at slot i: an fstring (the keys), or a plain frozen
- * String when !intern (the tape column's token cache — its documented
- * shape). Out of line: it allocates, and a hit never reaches it. */
-static JR_NOINLINE VALUE yep_kc_insert(kcache* c, uint32_t i, rb_encoding* enc, uint64_t k8, size_t sl,
-                                        const char* sp, int intern) {
-    VALUE s;
-    if (intern) {
-        s = rb_enc_interned_str(sp, (long)sl, enc);
-    } else {
-        s = rb_enc_str_new(sp, (long)sl, enc);
-        rb_str_freeze(s); /* shared between equal tokens: must be frozen */
-    }
-    /* the entry is written AFTER the allocation (it can run the GC): a
-     * half-published slot would hand back a stale VALUE */
-    c->e[i].k8 = k8;
-    c->e[i].len = (uint32_t)sl;
-    c->e[i].v = s;
-    yep_kc_set_used(c, i);
-    return s;
-}
-
-static JR_NOINLINE VALUE yep_kc_uncached(rb_encoding* enc, const char* sp, size_t sl, int intern) {
-    if (!intern) {
-        VALUE s = rb_enc_str_new(sp, (long)sl, enc);
-        rb_str_freeze(s);
-        return s;
-    }
-    return rb_enc_interned_str(sp, (long)sl, enc);
-}
-
-/* The cached frozen string for (sp, sl). A table too crowded to probe
- * falls through to the uncached build; correctness never depends on it. */
-static JR_INLINE VALUE yep_cached(kcache* c, rb_encoding* enc, const char* sp, size_t sl, int intern) {
-    uint64_t k8 = yep_load8(sp, sl);
-    uint64_t tag = (k8 ^ (uint64_t)sl * 0x9E3779B97F4A7C15ull) * 0xC2B2AE3D27D4EB4Full;
-    uint32_t i = (uint32_t)(tag ^ (tag >> 29)) & (YEP_KC - 1);
-    for (int probe = 0; probe < YEP_KC_PROBES; probe++, i = (i + 1) & (YEP_KC - 1)) {
-        if (JR_UNLIKELY(!yep_kc_used(c, i))) {
-            return yep_kc_insert(c, i, enc, k8, sl, sp, intern);
-        }
-        const kcent* e = &c->e[i];
-        if (e->k8 == k8 && e->len == (uint32_t)sl &&
-            (sl <= 8 || memcmp(RSTRING_PTR(e->v) + 8, sp + 8, sl - 8) == 0)) {
-            return e->v;
-        }
-    }
-    return yep_kc_uncached(enc, sp, sl, intern);
-}
-
-/* Token-cache knob (TODO.restructure/37): on = keys through the cache
- * above (fstrings); off = a fresh String per key, which MRI interns
- * itself at the insert. The CI referee A/Bs the net sign per arch. */
-enum { YEP_CACHE_ON = 0, YEP_CACHE_OFF = 1 };
-static int yep_cache_mode = YEP_CACHE_ON;
+int yep_cache_mode = YEP_CACHE_ON;
 
 /* Insert strategy (TODO.restructure/34): bulk = the object's whole
  * pair run in ONE rb_hash_bulk_insert; aset = the per-pair
@@ -204,12 +102,6 @@ static int yep_shape_mode = YEP_SHAPE_DEFAULT;
  * malloc/free pair was a tenth of the 142-byte lane. */
 #define YEP_JR_SBUF 4096
 
-typedef struct {
-    VALUE* ptr;
-    long capa;
-    long head;
-} jspill;
-
 static void jr_spill_mark(void* ptr) {
     jspill* s = (jspill*)ptr;
     if (s != NULL && s->ptr != NULL) {
@@ -240,6 +132,32 @@ static const rb_data_type_t jr_spill_type = {
     { jr_spill_mark, jr_spill_free, jr_spill_memsize, },
     0, 0, RUBY_TYPED_FREE_IMMEDIATELY
 };
+
+/* The spill's two operations, exported to the CBOR sink (value_stack.h):
+ * cbor_ruby.c stages its container members on the same kind of stack. */
+VALUE yep_jr_spill_new(size_t ncapa, const VALUE* from, size_t sp, jspill** out) {
+    jspill* s;
+    VALUE holder = TypedData_Make_Struct(0, jspill, &jr_spill_type, s);
+    VALUE* ptr = ALLOC_N(VALUE, ncapa);
+    if (sp > 0) {
+        MEMCPY(ptr, from, VALUE, sp);
+    }
+    s->ptr = ptr;
+    s->capa = (long)ncapa;
+    s->head = (long)sp;
+    *out = s;
+    return holder;
+}
+
+VALUE* yep_jr_spill_grow(jspill* s, size_t ncapa) {
+    VALUE* old = s->ptr;
+    VALUE* ptr = ALLOC_N(VALUE, ncapa);
+    MEMCPY(ptr, old, VALUE, (size_t)s->head);
+    s->ptr = ptr; /* published before the old buffer dies */
+    s->capa = (long)ncapa;
+    ruby_xfree(old);
+    return ptr;
+}
 
 /* ---- container frames ---------------------------------------------------- */
 enum { YEP_FR_SEQ = 0, YEP_FR_MAP = 1 };
@@ -305,22 +223,10 @@ static JR_NOINLINE void jr_grow(jr* j) {
     }
     if (j->holder == Qnil) {
         jspill* s;
-        VALUE holder = TypedData_Make_Struct(0, jspill, &jr_spill_type, s);
-        VALUE* ptr = ALLOC_N(VALUE, ncapa);
-        MEMCPY(ptr, j->stack, VALUE, j->sp);
-        s->ptr = ptr;
-        s->capa = (long)ncapa;
-        s->head = (long)j->sp;
-        j->holder = holder;
+        j->holder = yep_jr_spill_new(ncapa, j->stack, j->sp, &s);
         j->heap = s;
     } else {
-        jspill* s = j->heap;
-        VALUE* old = s->ptr;
-        VALUE* ptr = ALLOC_N(VALUE, ncapa);
-        MEMCPY(ptr, old, VALUE, s->head);
-        s->ptr = ptr; /* published before the old buffer dies */
-        s->capa = (long)ncapa;
-        ruby_xfree(old);
+        (void)yep_jr_spill_grow(j->heap, ncapa);
     }
     j->stack = j->heap->ptr;
     j->capa = ncapa;
@@ -770,7 +676,7 @@ after_value: /* a value is staged for the frame below (or the document is done) 
  *              (pay the minor GC in-window, like JSON.parse)
  *   adaptive — the pause with the heap bounded (below)
  */
-enum { YEP_GC_DISABLE = 0, YEP_GC_NONE = 1, YEP_GC_START = 2, YEP_GC_ADAPTIVE = 3 };
+/* YEP_GC_*: gc_window.h (the knob's spelling is shared with cbor_ruby.c) */
 /* Default per arch (TODO.restructure/35, two CI rounds of evidence):
  * - aarch64/darwin: NONE — +0 heap pages, the stdlib's own GC cadence
  *   (0.745x mean, h2h 91% on mac runners; disable was 0.899x/48%).
@@ -852,8 +758,8 @@ static void yep_gc_minor(void) {
  * a GC-live window reads the caller's bytes directly and the private copy
  * is not made. `GC.auto_compact` (the reader form, Ruby 2.7+) is the
  * public face on every supported minor (rb_gc_auto_compact_get is not in
- * 3.x's public headers). */
-static JR_NOINLINE int yep_gc_compacting(void) {
+ * 3.x's public headers). Exported to the CBOR sink (gc_window.h). */
+int yep_rb_gc_compacting(void) {
     static ID id_auto_compact = 0;
     if (id_auto_compact == 0) {
         id_auto_compact = rb_intern("auto_compact");
@@ -999,7 +905,7 @@ VALUE yep_rb_parse_json(VALUE input, int strict_dup) {
         if (len <= sizeof(j.sbuf)) {
             memcpy(j.sbuf, RSTRING_PTR(input), len);
             j.p = j.sbuf;
-        } else if (!yep_gc_compacting()) {
+        } else if (!yep_rb_gc_compacting()) {
             j.p = RSTRING_PTR(input); /* nothing can move it: the copy was a tenth of the large lane */
         } else {
             j.own = malloc(len ? len : 1);
