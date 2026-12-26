@@ -24,8 +24,15 @@ concurrency:
   group: release-dryrun-${{ github.ref }}
   cancel-in-progress: true
 
+# The called workflow's own jobs request these (bump: contents + PR
+# write; publish: contents + id-token write) and GitHub rejects a
+# cross-repo reusable-workflow call whose called-job permissions exceed
+# the caller's — a read-only block here fails the run at startup.
+# Dry runs never reach those write steps (publish: false skips them).
 permissions:
-  contents: read
+  contents: write
+  id-token: write
+  pull-requests: write
   actions: read
 
 jobs:
