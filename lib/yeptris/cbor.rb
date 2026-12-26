@@ -77,7 +77,27 @@ module Yeptris
       items
     end
 
+    # yeptris-ruby#514: the native dump face — ONE C walk of the host
+    # tree writes the engine's CBOR item bytes (the JSON dump face's
+    # mirror). The capability const is the probe (the #336 co-init law:
+    # another gem's copy of the ext may define Native without the face).
+    NATIVE_DUMP = (::Yeptris::Native.const_defined?(:DUMP_CBOR, false) rescue false)
+
     def dump(obj, canonical: true)
+      if NATIVE_DUMP
+        begin
+          data = ::Yeptris::Native.dump_cbor(obj, canonical)
+          # nil = the walk DECLINED this shape (an edge the per-node
+          # route owns: NaN, invalid-bytes strings, shared containers,
+          # objects outside the model) — the ladder below answers
+          return data unless data.nil?
+        rescue NameError => e
+          # only the module's own absence falls through; every other
+          # NameError stays the caller's (json.rb's load pattern)
+          raise if e.name != :Native
+        end
+      end
+
       # yeptris-ruby#322: the marshal face answers in one C call when
       # the host has an exact spelling; nil routes to the tree walk
       data = marshal_cbor_dump(obj, canonical)
