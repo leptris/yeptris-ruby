@@ -184,12 +184,26 @@ class Yeptris::Document
   # are transient C allocations; the wrapper cache is keyed on the
   # STABLE node id (yeptris_node_id), so the same node always yields
   # the same Ruby object no matter which query produced the handle.
+  #
+  # The route (yeptris-ruby#522): when the compiled bundle defined
+  # Yeptris::NativeNode, the mint happens in C over the same cache —
+  # one TypedData wrapper, no FFI::Pointer per node — and the node's
+  # reads are direct yeptris_node_* calls. Without the bundle this is
+  # the FFI Node as before. The public API is identical either way.
   def wrap_node(c_ptr)
     ensure_alive!
     return nil if c_ptr.null?
 
+    # Yeptris::Node's autoload is the route switch: node.rb's tail
+    # defines Yeptris::NativeNode only once it has loaded (so the
+    # constant check below must come after the reference).
+    klass = Yeptris::Node
+    if defined?(Yeptris::NativeNode)
+      return Yeptris::NativeNode.wrap(self, c_ptr.address)
+    end
+
     id = Yeptris::FFI.yeptris_node_id(c_ptr)
-    @wrapper_cache[id] ||= Yeptris::Node.new(c_ptr, self)
+    @wrapper_cache[id] ||= klass.new(c_ptr, self)
   end
 
   def document_count

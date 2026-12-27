@@ -6,6 +6,14 @@ require "time"
 # A node inside a document. Borrowed C memory: every call routes
 # through the owning document's liveness check — use after free
 # raises Yeptris::FreedError, never a segfault.
+#
+# Two routes, one API (yeptris-ruby#522): this FFI route (every read
+# crosses the FFI ladder), and Yeptris::NativeNode — the compiled
+# extension's TypedData SUBCLASS of this class whose reads are direct
+# yeptris_node_* calls. Document#wrap_node mints a NativeNode when the
+# bundle defined it; everything below the reads (#to_ruby,
+# #marshal_fast, the construction mutators) is inherited unchanged.
+# YEPTRIS_NODE_ROUTE=ffi pins the FFI route (the A/B and parity knob).
 class Yeptris::Node
   include Enumerable
 
@@ -228,7 +236,7 @@ class Yeptris::Node
 
   def map_add(key, node)
     key = key.to_s
-    rc = alive { Yeptris::FFI.yeptris_node_map_add(@c_ptr, key, key.bytesize, node.c_ptr) }
+    rc = alive { Yeptris::FFI.yeptris_node_map_add(c_ptr, key, key.bytesize, node.c_ptr) }
     Yeptris::FFI.check_status(rc, "yeptris_node_map_add")
     self
   end
@@ -238,7 +246,7 @@ class Yeptris::Node
   # cannot carry)
   def map_add_node(key_node, node)
     rc = alive do
-      Yeptris::FFI.yeptris_node_map_add_node(@c_ptr, key_node.c_ptr, node.c_ptr)
+      Yeptris::FFI.yeptris_node_map_add_node(c_ptr, key_node.c_ptr, node.c_ptr)
     end
     Yeptris::FFI.check_status(rc, "yeptris_node_map_add_node")
     self
@@ -246,33 +254,33 @@ class Yeptris::Node
 
   def map_set(key, node)
     key = key.to_s
-    rc = alive { Yeptris::FFI.yeptris_node_map_set(@c_ptr, key, key.bytesize, node.c_ptr) }
+    rc = alive { Yeptris::FFI.yeptris_node_map_set(c_ptr, key, key.bytesize, node.c_ptr) }
     Yeptris::FFI.check_status(rc, "yeptris_node_map_set")
     self
   end
 
   def map_del(key)
     key = key.to_s
-    alive { Yeptris::FFI.yeptris_node_map_del(@c_ptr, key, key.bytesize) }.zero?
+    alive { Yeptris::FFI.yeptris_node_map_del(c_ptr, key, key.bytesize) }.zero?
   end
 
   def seq_add(node)
-    rc = alive { Yeptris::FFI.yeptris_node_seq_add(@c_ptr, node.c_ptr) }
+    rc = alive { Yeptris::FFI.yeptris_node_seq_add(c_ptr, node.c_ptr) }
     Yeptris::FFI.check_status(rc, "yeptris_node_seq_add")
     self
   end
 
   # Props on synthesized nodes (15's YAMLTree); values copied in.
   def set_anchor(name)
-    alive { Yeptris::FFI.yeptris_node_set_anchor(@c_ptr, name, name.bytesize) }.zero?
+    alive { Yeptris::FFI.yeptris_node_set_anchor(c_ptr, name, name.bytesize) }.zero?
   end
 
   def set_tag(tag)
-    alive { Yeptris::FFI.yeptris_node_set_tag(@c_ptr, tag, tag.bytesize) }.zero?
+    alive { Yeptris::FFI.yeptris_node_set_tag(c_ptr, tag, tag.bytesize) }.zero?
   end
 
   def seq_del(index)
-    alive { Yeptris::FFI.yeptris_node_seq_del(@c_ptr, index) }.zero?
+    alive { Yeptris::FFI.yeptris_node_seq_del(c_ptr, index) }.zero?
   end
 
   # ---- Ruby materialization (Psych-compatible) ----
@@ -299,7 +307,7 @@ class Yeptris::Node
 
     out_p = ::FFI::MemoryPointer.new(:pointer)
     olen_p = ::FFI::MemoryPointer.new(:size_t)
-    st = alive { Yeptris::FFI.yeptris_marshal_node(@c_ptr, out_p, olen_p) }
+    st = alive { Yeptris::FFI.yeptris_marshal_node(c_ptr, out_p, olen_p) }
     if st == Yeptris::FFI::ERROR_UNSUPPORTED
       nil
     elsif st != Yeptris::FFI::OK
@@ -479,4 +487,20 @@ class Yeptris::Node
     @document.ensure_alive!
     yield
   end
+end
+
+# The direct-ABI traversal face (yeptris-ruby#522): when the compiled
+# bundle is present Yeptris::NativeNode subclasses this class — the C
+# methods registered by Yeptris::Native.init_native_node replace only
+# the reads; every Ruby-level behavior is inherited verbatim. The probe
+# is the #336 co-init law's pair (the capability const AND the method):
+# another gem's copy of the extension may have defined Yeptris::Native
+# first without this face. YEPTRIS_NODE_ROUTE=ffi keeps the FFI route
+# in a bundle-present process (the parity specs and the referee's A/B).
+if defined?(Yeptris::Native::NODE) &&
+   Yeptris::Native.respond_to?(:init_native_node) &&
+   ENV["YEPTRIS_NODE_ROUTE"] != "ffi"
+  class Yeptris::NativeNode < Yeptris::Node
+  end
+  Yeptris::Native.init_native_node(Yeptris::NativeNode)
 end

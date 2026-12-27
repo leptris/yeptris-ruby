@@ -225,6 +225,19 @@ Platform gems ship one bundle per supported minor (`SUPPORTED_MINORS`:
 ships no Windows 4.1 build) — Ruby 4.1 on Windows rides the FFI ladder
 until it lands.
 
+=== Node routes: NativeNode and the FFI fallback (yeptris-ruby#522)
+
+`Document#root` / `#wrap_node` mint one of two wrappers, same API:
+`Yeptris::NativeNode` when the compiled bundle defined it (a subclass
+of `Yeptris::Node` whose reads — kind/value/style/tag/anchor/to_i/
+to_f/to_bool/tag_id/size/seq_count/seq_at/each/map_count/[]/key?/
+each_pair — are direct `yeptris_node_*` C calls, with no FFI crossing
+per node), or the FFI `Yeptris::Node` when the bundle is absent. The
+wrapper cache (by node id) is the same on both routes, so identity,
+alias targets and `to_ruby` behave identically; `YEPTRIS_NODE_ROUTE=ffi`
+pins the FFI route in a bundle-present process (the parity specs and
+the referee `benchmark/native_node_walk.rb`).
+
 == Shipped beyond the original plan
 
 * **Ractor support** — the public surface works inside non-main
