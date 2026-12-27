@@ -32,6 +32,15 @@ dll="${1:?usage: win-native-proof.sh <path/to/the/engine.dll> [repo-root] (set Y
 root="${2:-$(pwd)}"
 src="${YEPTRIS_SRC:-}"
 
+# mkmf hands these paths to the compiler (-I) and to Dir[] globs: a
+# mixed-separator Windows path (D:\a/_temp/...) breaks both, so
+# normalize to forward slashes where cygpath exists (Git-Bash); a POSIX
+# host passes through unchanged.
+norm() { cygpath -m "$1" 2>/dev/null || printf '%s' "$1"; }
+dll="$(norm "$dll")"
+root="$(norm "$root")"
+src="$(norm "$src")"
+
 [ -f "$dll" ] || { echo "win-native-proof: no engine at $dll" >&2; exit 2; }
 [ -n "$src" ] || { echo "win-native-proof: set YEPTRIS_SRC (the engine headers)" >&2; exit 2; }
 [ -d "$root/ext/yeptris_native" ] || { echo "win-native-proof: $root is not the binding checkout" >&2; exit 2; }
