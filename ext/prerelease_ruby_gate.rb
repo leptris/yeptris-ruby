@@ -34,9 +34,16 @@ module Yeptris
 
     module_function
 
+    # The marker is the token right after the version in RUBY_DESCRIPTION
+    # ("ruby 4.1.0preview2 (...)", "ruby 4.1.0rc1 (...)") — anchored there
+    # so host tags like [aarch64-mingw-ucrt] cannot match ("rc" inside
+    # "aarch64": the aarch64-mingw-ucrt dry-run cell hit that false
+    # positive).
+    PRERELEASE_DESCRIPTION = /\Aruby\s+\d+(?:\.\d+)*(?:preview|rc)\d*/
+
     # Whether the interpreter that would build the bundle is a prerelease.
     def prerelease?(patchlevel: RUBY_PATCHLEVEL, description: RUBY_DESCRIPTION)
-      patchlevel.negative? || description.match?(/(?:preview|rc)\d*/)
+      patchlevel.negative? || description.match?(PRERELEASE_DESCRIPTION)
     end
 
     # Raises (abort) unless the interpreter is a release, or the lane

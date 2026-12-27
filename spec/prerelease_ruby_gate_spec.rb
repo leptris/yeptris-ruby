@@ -31,6 +31,17 @@ RSpec.describe "Yeptris::PrereleaseRubyGate" do
       expect(gate.prerelease?(patchlevel: 0, description: preview)).to be(true)
       expect(gate.prerelease?(patchlevel: 0, description: preview.sub("preview2", "rc1"))).to be(true)
     end
+
+    it "does not read the marker out of the host tag — aarch64 contains 'rc'" do
+      arm = "ruby 3.4.13 (2026-11-19 revision 48857d6f2e) +PRISM [aarch64-mingw-ucrt]"
+      expect(gate.prerelease?(patchlevel: 255, description: arm)).to be(false)
+    end
+
+    it "still flags a real prerelease whose host tag also carries aarch64" do
+      arm_preview = "ruby 4.1.0preview2 (2026-11-01 revision 000000000000) [aarch64-linux]"
+      expect(gate.prerelease?(patchlevel: -1, description: arm_preview)).to be(true)
+      expect(gate.prerelease?(patchlevel: 0, description: arm_preview)).to be(true)
+    end
   end
 
   describe ".check!" do
