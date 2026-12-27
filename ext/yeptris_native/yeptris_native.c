@@ -331,6 +331,33 @@ static VALUE native_load_json(int argc, VALUE* argv, VALUE self) {
     return yep_rb_parse_json(input, RTEST(strict));
 }
 
+/* The visit's arguments travel in one struct: rb_ensure passes a
+ * single VALUE through to both callbacks (the json_ruby.c idiom). */
+typedef struct {
+    rb_ctx* c;
+    VALUE input;
+    int sch;
+    YeptrisStatus st;
+} rb_load_call;
+
+static VALUE native_load_body(VALUE arg) {
+    rb_load_call* lc = (rb_load_call*)arg;
+    lc->st = yeptris_visit(RSTRING_PTR(lc->input), (size_t)RSTRING_LEN(lc->input),
+                           (YeptrisSchema)lc->sch, &k_vt, lc->c);
+    return Qnil;
+}
+
+/* The shared GC-pause window must be left on the raise path too: an
+ * exception out of an allocation inside a visit callback (NoMemoryError
+ * — the callbacks build every node) unwound past the leave and left the
+ * GC disabled process-wide (json_ruby.c and cbor_ruby.c carry the same
+ * ensure for the same reason). */
+static VALUE native_load_ensure(VALUE arg) {
+    (void)arg;
+    yep_rb_gc_pause_leave();
+    return Qnil;
+}
+
 static VALUE native_load(VALUE self, VALUE input, VALUE schema) {
     (void)self;
     StringValue(input);
@@ -346,11 +373,14 @@ static VALUE native_load(VALUE self, VALUE input, VALUE schema) {
     c.root = Qnil;
     c.pending_anchor = Qnil;
     c.anchors = rb_hash_new();
+    rb_load_call lc;
+    lc.c = &c;
+    lc.input = input;
+    lc.sch = sch;
+    lc.st = YEPTRIS_OK;
     (void)yep_rb_gc_pause_enter();
-    YeptrisStatus st = yeptris_visit(RSTRING_PTR(input), (size_t)RSTRING_LEN(input),
-                                     (YeptrisSchema)sch, &k_vt, &c);
-    yep_rb_gc_pause_leave();
-    return ctx_result(&c, st);
+    rb_ensure(native_load_body, (VALUE)&lc, native_load_ensure, (VALUE)&lc);
+    return ctx_result(&c, lc.st);
 }
 
 /* load_stream: accumulate documents into an Array. */
