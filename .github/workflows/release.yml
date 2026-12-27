@@ -350,8 +350,13 @@ jobs:
           LIB="$RUNNER_TEMP/pgem/yeptris-c/build/bin/Release/yeptris.dll"
           [ -f "$LIB" ] || LIB="$RUNNER_TEMP/pgem/yeptris-c/build/src/Release/yeptris.dll"
           [ -f "$LIB" ] || LIB="$RUNNER_TEMP/pgem/yeptris-c/build/src/yeptris.dll"
-          cp "$LIB" "$(dirname "$LIB")/libyeptris.dll"
-          echo "YEPTRIS_LIB_PATH=$(cygpath -m "$(dirname "$LIB")/libyeptris.dll")" >> "$GITHUB_ENV"
+          # yeptris-ruby#528: hand the per-minor extconfs the engine by
+          # its REAL name — no libyeptris.dll alias. mingw ld records the
+          # DLL's internal export name in the bundle's import table
+          # (yeptris.dll), and the gem must ship the DLL under that same
+          # base name; the extconf links whatever path it is given (it
+          # stages its own lib-prefixed copy for mkmf's -lyeptris probe).
+          echo "YEPTRIS_LIB_PATH=$(cygpath -m "$LIB")" >> "$GITHUB_ENV"
           echo "YEPTRIS_SRC=$(cygpath -m "$RUNNER_TEMP/pgem/yeptris-c/src")" >> "$GITHUB_ENV"
 
       - name: Per-minor native DLL 3.3 (Windows)
@@ -476,9 +481,23 @@ jobs:
       - name: Smoke the platform gem
         shell: bash
         run: |
-          test -f "$RUNNER_TEMP/pgem/gempath" && \
-            scripts/smoke-gem.sh "$(cut -d= -f2 "$RUNNER_TEMP/pgem/gempath")" \
-              "$(pwd)" || echo "no platform gem this run"
+          # A MISSING gem is a legitimate skip (the script exits 0 when
+          # the lockstep binding tag has not landed yet); a FAILED smoke
+          # is not. The old `test -f ... && smoke-gem.sh ... || echo`
+          # chained both into the same echo, so every smoke failure —
+          # including "the native materializer did not ride" on the
+          # Windows legs, which was true for months (yeptris-ruby#528) —
+          # printed "no platform gem this run" and left the step green.
+          if [ ! -f "$RUNNER_TEMP/pgem/gempath" ]; then
+            echo "no platform gem this run"
+            exit 0
+          fi
+          # The smoke must self-locate the SHIPPED engine: an inherited
+          # YEPTRIS_LIB_PATH makes ffi load the build tree's copy, whose
+          # base name matches the bundle's import by construction — the
+          # gem could ship any file name and still pass (yeptris-ruby#528).
+          unset YEPTRIS_LIB_PATH
+          scripts/smoke-gem.sh "$(cut -d= -f2 "$RUNNER_TEMP/pgem/gempath")" "$(pwd)"
 
       - uses: actions/upload-artifact@v4
         with:

@@ -29,3 +29,7 @@ lib/yeptris/yeptris_native_*.dll
 vendor/
 # the extconf-generated engine version header (a dev-tree build artifact)
 ext/yeptris_native/version.h
+# the ucrt engine staged flat under its Windows IMPORT name
+# (yeptris-ruby#528) and the extconf's build-local link probe copy
+lib/yeptris.dll
+ext/yeptris_native/engine-link/
