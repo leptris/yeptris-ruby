@@ -24,6 +24,14 @@ require "rbconfig"
 require "fileutils"
 require "open3"
 
+# The prerelease-interpreter gate — ONE copy, shared with the standalone
+# per-minor script (ext/build_native_per_minor.rb). The org release
+# train's cells build through the tasks below, so the gate must sit on
+# THIS path: refusing a preview interpreter anywhere else would leave
+# `rake compile` / `rake native:ext` publishing pre-final bundles.
+# Opt-ins and their records: ext/prerelease_ruby_gate.rb.
+require_relative "../ext/prerelease_ruby_gate"
+
 module YeptrisRelease
   ROOT = File.expand_path("..", __dir__)
 
@@ -70,7 +78,7 @@ module YeptrisRelease
   end
 
   # ENGINE_VERSION (the workflow's engine_version input) wins; otherwise
-  # the lockstep pin derived from VERSION (0.6.119.5 -> 0.6.119).
+  # the lockstep pin derived from VERSION (0.6.120.0 -> 0.6.120).
   def engine_version
     v = ENV["ENGINE_VERSION"].to_s
     return v unless v.empty?
@@ -263,6 +271,11 @@ module YeptrisRelease
   # Build the native materializer for the Ruby on PATH against the
   # given engine binary + header tree. Returns the artifact path.
   def build_ext!(engine_lib, src_root)
+    # A platform gem's bundle for a released minor comes from that
+    # minor's released Ruby — refused here, before the compile (the
+    # standalone per-minor script asks the same gate).
+    Yeptris::PrereleaseRubyGate.check!
+
     ext = ext_dir
     Dir.chdir(ext) do
       # A stale Makefile/objects from another ruby minor must never be

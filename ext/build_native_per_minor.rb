@@ -34,6 +34,17 @@ ext_dir = File.join(root, "ext", "yeptris_native")
 minor = RUBY_VERSION[/\A\d+\.\d+/].tr(".", "_")
 windows = RbConfig::CONFIG["host_os"] =~ /mingw|mswin/
 
+# A released minor's bundle must come from a released interpreter
+# (leptris-ruby#763/#766, the org native-layer pattern) — the gate lives
+# in ext/prerelease_ruby_gate.rb, ONE copy shared with the rake build the
+# org release train's cells run (rakelib/native.rake); its comment is the
+# record of the two deliberate opt-ins (YEPTRIS_PRERELEASE_RUBY=1 for a
+# probe lane, and a container build, whose docker-library toolchain for
+# the minor may still be the rc set).
+require_relative "prerelease_ruby_gate"
+
+Yeptris::PrereleaseRubyGate.check!
+
 Dir.chdir(ext_dir) do
   system(RbConfig.ruby, "extconf.rb") or abort "extconf failed under #{RUBY_VERSION}"
   # mkmf's link binds the CURRENT Ruby's runtime DLL — exactly

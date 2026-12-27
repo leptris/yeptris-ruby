@@ -40,7 +40,7 @@ jobs:
     with:
       gem: yeptris
       engine_repo: leptris/yeptris
-      engine_version: '0.6.119'
+      engine_version: '0.6.120'
       next_version: ${{ inputs.next_version || '' }}
       ref: ''
       publish: true

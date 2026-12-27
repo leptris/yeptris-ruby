@@ -238,6 +238,9 @@ void yep_rb_init_json(void); /* the GC window's one-time state (main thread) */
 VALUE yep_rb_cbor_load(const char* p, size_t len, int strict);
 /* fused Ruby→JSON (json_dump.c, yeptris-ruby#445) — the dump mirror */
 VALUE yep_rb_dump_json(VALUE obj);
+/* fused Ruby→CBOR (cbor_dump.c, yeptris-ruby#514) — Qundef when the tree
+ * holds a shape the walk declines (the Ruby side keeps its ladder) */
+VALUE yep_rb_dump_cbor(VALUE obj, int canonical);
 
 #ifndef YEP_NO_D2S_JSON
 static VALUE native_dump_json(VALUE self, VALUE obj) {
@@ -245,6 +248,22 @@ static VALUE native_dump_json(VALUE self, VALUE obj) {
     return yep_rb_dump_json(obj);
 }
 #endif
+
+/* yeptris-ruby#514: the CBOR dump face. Returns nil on a declined shape
+ * (nil is not a valid CBOR dump answer — the Ruby side routes it to the
+ * marshal/tree ladder with the same two-argument contract). */
+static VALUE native_dump_cbor(int argc, VALUE* argv, VALUE self) {
+    (void)self;
+    VALUE obj, canonical;
+    if (argc == 2) {
+        obj = argv[0];
+        canonical = argv[1];
+    } else {
+        rb_scan_args(argc, argv, "11", &obj, &canonical);
+    }
+    VALUE out = yep_rb_dump_cbor(obj, RTEST(canonical));
+    return out == Qundef ? Qnil : out;
+}
 
 /* the columnar face's bulk reads (json_ruby.c, yeptris-ruby#445): the
  * tape arrives as its FFI struct address (Tape#c_ptr.address) — the
@@ -498,6 +517,50 @@ static VALUE native_self_check_body(VALUE unused) {
     VALUE one = rb_hash_lookup(c, rb_str_new_cstr("k"));
     if (!RB_INTEGER_TYPE_P(one) || !rb_eql(one, INT2FIX(1))) return Qfalse;
 
+    /* CBOR dump (yeptris-ruby#514): the item kernels are the engine's
+     * cbor/encode.c law, compiled into this bundle (not exported from
+     * the shared library) — pin the bytes they own: a preferred half
+     * float, a single, a double, the diagnostic word, a simple(N), an
+     * int64 edge, and the canonical key order. {"b"=>1,"a"=>[1,1.5]} ->
+     * A2 61 61 82 01 F9 3E 00 61 62 01; "undefined" -> F7; "simple(32)"
+     * -> F8 20; -2^63 -> 3B 7F FF FF FF FF FF FF FF. */
+    {
+        static const char want[] = {'\xA2', 'a', 'a', '\x82', '\x01', '\xF9', '>', '\x00',
+                                    'a', 'b', '\x01'};
+        VALUE h = rb_hash_new();
+        VALUE seq = rb_ary_new();
+        rb_ary_push(seq, INT2FIX(1));
+        rb_ary_push(seq, DBL2NUM(1.5));
+        rb_hash_aset(h, rb_utf8_str_new_cstr("b"), INT2FIX(1));
+        rb_hash_aset(h, rb_utf8_str_new_cstr("a"), seq);
+        VALUE d = yep_rb_dump_cbor(h, 1);
+        if (!RB_TYPE_P(d, T_STRING) || RSTRING_LEN(d) != (long)sizeof(want) ||
+            memcmp(RSTRING_PTR(d), want, sizeof(want)) != 0) {
+            return Qfalse;
+        }
+        VALUE u = yep_rb_dump_cbor(rb_utf8_str_new_cstr("undefined"), 1);
+        if (!RB_TYPE_P(u, T_STRING) || RSTRING_LEN(u) != 1 || RSTRING_PTR(u)[0] != '\xF7') {
+            return Qfalse;
+        }
+        VALUE s32 = yep_rb_dump_cbor(rb_utf8_str_new_cstr("simple(32)"), 1);
+        if (!RB_TYPE_P(s32, T_STRING) || RSTRING_LEN(s32) != 2 || RSTRING_PTR(s32)[0] != '\xF8' ||
+            RSTRING_PTR(s32)[1] != 32) {
+            return Qfalse;
+        }
+        static const char neg[] = {'\x3B', '\x7F', '\xFF', '\xFF', '\xFF', '\xFF', '\xFF',
+                                   '\xFF', '\xFF'};
+        VALUE mn = yep_rb_dump_cbor(LL2NUM(INT64_MIN), 1);
+        if (!RB_TYPE_P(mn, T_STRING) || RSTRING_LEN(mn) != (long)sizeof(neg) ||
+            memcmp(RSTRING_PTR(mn), neg, sizeof(neg)) != 0) {
+            return Qfalse;
+        }
+        /* a declined shape answers Qundef (the Ruby side maps it): a
+         * binary string whose bytes are not ASCII is the per-node
+         * route's !binary refusal */
+        VALUE bad = yep_rb_dump_cbor(rb_str_new("\xFF", 1), 1);
+        if (bad != Qundef) return Qfalse;
+    }
+
 #ifndef YEP_NO_D2S_JSON
     /* dump (yeptris-ruby#445): the escape table's three marked bytes
      * in one string — quote, backslash, a C0 control — and the two
@@ -588,6 +651,13 @@ RUBY_FUNC_EXPORTED void Init_native(void) {
     rb_define_singleton_method(mNat, "tape_ints", native_tape_ints, 1);
     rb_define_singleton_method(mNat, "tape_floats", native_tape_floats, 1);
     rb_define_singleton_method(mNat, "tape_strings", native_tape_strings, 1);
+    /* The CBOR dump face (#514): ONE C walk of the host tree writes the
+     * engine's item bytes (the JSON dump face's mirror). The capability
+     * const is the binding's probe (#336 co-init law). */
+    rb_define_singleton_method(mNat, "dump_cbor", native_dump_cbor, -1);
+    if (!rb_const_defined_at(mNat, rb_intern("DUMP_CBOR"))) {
+        rb_define_const(mNat, "DUMP_CBOR", Qtrue);
+    }
     if (!rb_const_defined_at(mNat, rb_intern("TAPE_COLUMNS"))) {
         rb_define_const(mNat, "TAPE_COLUMNS", Qtrue);
     }

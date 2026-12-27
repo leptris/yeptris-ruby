@@ -41,7 +41,7 @@ jobs:
     with:
       gem: yeptris
       engine_repo: leptris/yeptris
-      engine_version: '0.6.119'
+      engine_version: '0.6.120'
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
       publish: false
     secrets: inherit
