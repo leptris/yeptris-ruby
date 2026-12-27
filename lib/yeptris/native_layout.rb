@@ -55,14 +55,28 @@ module Yeptris
     end
 
     # The per-minor DOT-FREE bundle feature name (contract clause 2):
-    # yeptris/native_<major>_<minor> — MRI derives the init symbol
-    # from the feature basename cut at the first dot, so the file name
-    # carries no dot (native_3_4.so resolves Init_native_3_4; the old
-    # native-<minor>.so name asked for the untypeable "Init_native-3",
-    # #157).
+    # yeptris/yeptris_native_<major>_<minor> — MRI derives the init
+    # symbol from the feature basename cut at the first dot, so the
+    # file name carries no dot (yeptris_native_3_4.so resolves
+    # Init_yeptris_native_3_4; the old native-<minor>.so name asked for
+    # the untypeable "Init_native-3", #157).
+    #
+    # The GEM-NAME prefix is load-bearing (serialbench 2026-12-27):
+    # the old native_<major>_<minor> name resolved Init_native_<minor>
+    # — the SAME symbol leptris's bundle (lib/leptris/xml/
+    # native_3_4.so) and teptris's export (each tris gem ships
+    # Init_native_<minor> stubs) — and Ruby opens extensions
+    # RTLD_LAZY|RTLD_GLOBAL (ruby 3.4 dln.c:388), so the first-loaded
+    # gem's init won on glibc: `require "leptris"` followed by
+    # `require "yeptris/native_3_4"` succeeded silently while running
+    # leptris's init, leaving Yeptris::Native undefined and every
+    # Yeptris::JSON.load on the FFI ladder (0.91-1.16x parity on
+    # macOS vs 0.08-0.26x on ubuntu/windows; 90 vs 491 allocations for
+    # a small load). The gem-namespaced feature makes the init symbol
+    # unique — yeptris's require can never bind another gem's init.
     def bundle_feature(version = RUBY_VERSION)
       minor = version[/\A\d+\.\d+/].tr(".", "_")
-      "yeptris/native_#{minor}"
+      "yeptris/yeptris_native_#{minor}"
     end
   end
 end

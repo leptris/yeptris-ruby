@@ -209,16 +209,22 @@ The CBOR faces ride the same materializer:
 ....
 cd ext/yeptris_native
 YEPTRIS_LIB_PATH=/path/to/libyeptris.dylib ruby extconf.rb && make
-cp native_<major>_<minor>.bundle ../../lib/yeptris/   # or .so on Linux
+cp yeptris_native_<major>_<minor>.bundle ../../lib/yeptris/   # or .so on Linux
 ....
 
-The bundle name is DOT-FREE per Ruby minor (`native_4_0.bundle` —
-MRI derives the init symbol `Init_native_4_0` from the basename cut
-at the first dot). `require "yeptris"` picks its own minor's bundle
-up automatically (`Yeptris::JSON` then uses it); a missing build
-falls back to the FFI ladder — the gem installs without compiling,
-and a bundle built by any other minor is never attempted (the
-wrong-ABI guard).
+The bundle name is DOT-FREE per Ruby minor and gem-namespaced
+(`yeptris_native_4_0.bundle` — MRI derives the init symbol
+`Init_yeptris_native_4_0` from the basename cut at the first dot). The
+`yeptris_` prefix keeps the init symbol unique across the tris gems:
+leptris and teptris ship their own `Init_native_<minor>` bundles, and
+Ruby opens extensions `RTLD_LAZY|RTLD_GLOBAL`, so a shared symbol let
+the first-loaded gem's init run for the second require on glibc
+(`require "leptris"` first left `Yeptris::Native` undefined on
+linux/windows — the serialbench 2026-12-27 split). `require "yeptris"`
+picks its own minor's bundle up automatically (`Yeptris::JSON` then
+uses it); a missing build falls back to the FFI ladder — the gem
+installs without compiling, and a bundle built by any other minor is
+never attempted (the wrong-ABI guard).
 
 Platform gems ship one bundle per supported minor (`SUPPORTED_MINORS`:
 3.3, 3.4, 4.0, 4.1). Windows has no 4.1 bundle yet (ruby/setup-ruby

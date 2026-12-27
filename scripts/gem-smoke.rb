@@ -24,14 +24,16 @@ assert_eq(Yeptris::VERSION, expected, "version")
 
 spec = Gem.loaded_specs["yeptris"]
 # the per-minor DOT-FREE bundles (the org native-layer contract
-# clause 2): native_<major>_<minor>.{bundle,so,dll} at lib/yeptris/
-if spec && Dir.glob(File.join(spec.gem_dir, "lib", "yeptris", "native_*.{bundle,so,dll}")).any?
+# clause 2): yeptris_native_<major>_<minor>.{bundle,so,dll} at
+# lib/yeptris/ (gem-namespaced since the RTLD_GLOBAL Init collision
+# fix — see the co-load lane below)
+if spec && Dir.glob(File.join(spec.gem_dir, "lib", "yeptris", "yeptris_native_*.{bundle,so,dll}")).any?
   # a platform gem carries bundles: THIS ruby's bundle MUST activate
   # (a silent fallback would ship the perf win dead — the
   # libruby-link bug)
   dlext = RbConfig::CONFIG["DLEXT"]
   this_minor = RUBY_VERSION[/\A\d+\.\d+/].tr(".", "_")
-  if Dir.glob(File.join(spec.gem_dir, "lib", "yeptris", "native_#{this_minor}.#{dlext}")).any? &&
+  if Dir.glob(File.join(spec.gem_dir, "lib", "yeptris", "yeptris_native_#{this_minor}.#{dlext}")).any? &&
      !defined?(::Yeptris::Native)
     # DIAGNOSE before judging: re-run the loader's own require and
     # surface the real LoadError (system-loader dependency resolution
@@ -39,7 +41,7 @@ if spec && Dir.glob(File.join(spec.gem_dir, "lib", "yeptris", "native_*.{bundle,
     # FFI's YEPTRIS_LIB_PATH dlopen does not register a lookup path
     # for MRI's require).
     begin
-      require "yeptris/native_#{this_minor}"
+      require Yeptris.native_bundle_feature
       diag = "the re-require activated it"
     rescue LoadError, RuntimeError => e
       diag = "#{e.class}: #{e.message}"
@@ -51,7 +53,7 @@ if spec && Dir.glob(File.join(spec.gem_dir, "lib", "yeptris", "native_*.{bundle,
     # installed gem where the vendored engine ships beside the
     # bundle) keeps the hard gate.
     if ENV["YEPTRIS_SMOKE_REPO_LIB"]
-      warn "smoke: native_#{this_minor} present but not loaded (#{diag}); " \
+      warn "smoke: yeptris_native_#{this_minor} present but not loaded (#{diag}); " \
            "repo-lib face continues on the FFI ladder"
     else
       raise "SMOKE FAIL native bundle shipped but not loaded (#{diag})"
@@ -59,6 +61,65 @@ if spec && Dir.glob(File.join(spec.gem_dir, "lib", "yeptris", "native_*.{bundle,
   end
 end
 engine = defined?(::Yeptris::Native) ? "native+ffi" : "ffi"
+
+# The co-load lane (serialbench 2026-12-27): the leptris gem ships its
+# own bundle exporting Init_native_<minor> (lib/leptris/xml/
+# native_<minor>.so), and Ruby opens extensions RTLD_LAZY|RTLD_GLOBAL
+# (ruby 3.4 dln.c:388) — while yeptris's bundle carried the SAME
+# symbol, `require "leptris"` first made yeptris's require run
+# leptris's init silently: Yeptris::Native stayed undefined and every
+# Yeptris::JSON.load fell to the FFI ladder (ubuntu/windows 0.08-0.26x
+# vs macOS parity). The bundle is gem-namespaced now
+# (yeptris_native_<minor> -> Init_yeptris_native_<minor>); prove the
+# leptris-first order activates yeptris's own bundle, in a FRESH
+# process (this one already loaded yeptris). The repo-lib face puts
+# the checkout's lib first; the installed-gem face inherits the
+# caller's GEM_HOME. The child runs BUNDLER-FREE: Bundler narrows the
+# gem set to the Gemfile (leptris is not a dependency), so under
+# `bundle exec` both the probe and the child's `require "leptris"`
+# must look past it.
+def leptris_gem_installed?
+  begin
+    Gem::Specification.find_by_name("leptris")
+    return true
+  rescue Gem::MissingSpecError, LoadError
+    nil
+  end
+  Gem.path.any? { |dir| Dir.glob(File.join(dir, "gems", "leptris-[0-9]*")).any? }
+end
+
+# The env hash is a DELTA over the inherited environment (a deleted key
+# stays inherited), so the bundler keys ride as explicit nils.
+def co_load_child_env
+  env = {}
+  ENV.each_key do |k|
+    env[k] = nil if k == "RUBYOPT" || k.start_with?("BUNDLER_", "BUNDLE_")
+  end
+  rubyopt = ENV["RUBYOPT"].to_s.split.reject { |opt| opt.include?("bundler") }
+  env["RUBYOPT"] = rubyopt.join(" ") unless rubyopt.empty?
+  env
+end
+
+if leptris_gem_installed?
+  co_load = 'require "leptris"; require "yeptris"; exit(defined?(::Yeptris::Native) ? 0 : 1)'
+  argv = [RbConfig.ruby]
+  argv += ["-I", File.expand_path("../lib", __dir__)] if ENV["YEPTRIS_SMOKE_REPO_LIB"]
+  argv += ["-e", co_load]
+  out = IO.popen(co_load_child_env, argv, err: [:child, :out], &:read)
+  native = $?.success?
+  puts "co-load lane: leptris-first Native=#{native ? 'defined' : 'nil'}"
+  unless native
+    msg = "SMOKE FAIL co-load lane: require \"leptris\" then \"yeptris\" left " \
+          "Yeptris::Native undefined (#{out.to_s.strip})"
+    if ENV["YEPTRIS_SMOKE_REPO_LIB"]
+      warn "#{msg}; repo-lib face continues"
+    else
+      raise msg
+    end
+  end
+else
+  puts "co-load lane: skipped (no leptris gem)"
+end
 
 json = Yeptris::JSON
 assert_eq(json.load('{"a": 1e3}'), { "a" => 1000.0 }, "json float shape (spec 10.3.2)")

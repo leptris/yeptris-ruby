@@ -82,10 +82,15 @@ module Yeptris
 
   # The per-minor native materializer's feature name (the org
   # native-layer contract, leptris-ruby#671 clause 2): DOT-FREE
-  # yeptris/native_<major>_<minor> — MRI derives the init symbol from
-  # the feature basename cut at the first dot (native_3_4.so resolves
-  # Init_native_3_4). The naming SSOT is NativeLayout (the packaging
-  # script and CI gates consume the same mapping).
+  # yeptris/yeptris_native_<major>_<minor> — gem-namespaced so the
+  # init symbol is unique. MRI derives the init symbol from the
+  # feature basename cut at the first dot (yeptris_native_3_4.so
+  # resolves Init_yeptris_native_3_4; the old native_3_4.so resolved
+  # Init_native_3_4 — the same symbol leptris's and teptris's bundles
+  # export, and Ruby's RTLD_GLOBAL dlopen let the first-loaded gem's
+  # init win on glibc: serialbench 2026-12-27). The naming SSOT is
+  # NativeLayout (the packaging script and CI gates consume the same
+  # mapping).
   def self.native_bundle_feature
     NativeLayout.bundle_feature
   end
@@ -181,11 +186,17 @@ end
 #
 # The org native-layer contract (leptris-ruby#671 clause 2): ONE
 # compiled bundle per Ruby minor, DOT-FREE, flat at
-# lib/yeptris/native_<major>_<minor>.so (.bundle on darwin, one DLL
-# per minor on windows — a PE DLL must bind its build Ruby's runtime,
-# the #207/#227 lesson). MRI derives the init symbol from the feature
-# basename cut at the first dot: native_3_4.so resolves Init_native_3_4
-# (the old native-<minor>.so name asked for the untypeable
+# lib/yeptris/yeptris_native_<major>_<minor>.so (.bundle on darwin,
+# one DLL per minor on windows — a PE DLL must bind its build Ruby's
+# runtime, the #207/#227 lesson). MRI derives the init symbol from
+# the feature basename cut at the first dot: yeptris_native_3_4.so
+# resolves Init_yeptris_native_3_4. The gem-name prefix is
+# load-bearing: the old native_3_4.so resolved Init_native_3_4, the
+# same symbol leptris's and teptris's bundles export, and Ruby opens
+# extensions RTLD_LAZY|RTLD_GLOBAL (dln.c), so on glibc the
+# first-loaded gem's init ran for yeptris's require and
+# Yeptris::Native stayed undefined (serialbench 2026-12-27; the old
+# native-<minor>.so name also asked for the untypeable
 # "Init_native-3" — #157).
 #
 # NO unversioned fallback, ever: a bundle built by any other minor is

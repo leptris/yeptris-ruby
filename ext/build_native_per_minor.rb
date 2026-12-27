@@ -2,7 +2,7 @@
 
 # Builds the native materializer for the CURRENT Ruby and stages it
 # as the per-minor DOT-FREE bundle
-# (lib/yeptris/native_<major>_<minor>.<so|bundle|dll>; the org
+# (lib/yeptris/yeptris_native_<major>_<minor>.<so|bundle|dll>; the org
 # native-layer contract clause 2 — the leptris-ruby#671 canonical
 # shape, migrating the old <minor>/native.so subdirs away).
 #
@@ -14,9 +14,14 @@
 # ships no artifact and falls back loudly to the FFI ladder.
 #
 # MRI derives the init symbol from the feature basename cut at the
-# first dot — native_3_4.so resolves Init_native_3_4 (the old
-# native-<minor>.so name asked for the untypeable "Init_native-3",
-# #157; the extconf's mkmf target name IS this file name).
+# first dot — yeptris_native_3_4.so resolves Init_yeptris_native_3_4.
+# The gem-name prefix keeps the init symbol unique across the tris
+# gems: the old native_3_4.so resolved Init_native_3_4, the same
+# symbol leptris's and teptris's bundles export, and Ruby's
+# RTLD_GLOBAL dlopen let the first-loaded gem's init win on glibc
+# (serialbench 2026-12-27; the even older native-<minor>.so name
+# asked for the untypeable "Init_native-3", #157; the extconf's mkmf
+# target name IS this file name).
 #
 # Unix bundles link the same shape build-platform-gem.sh uses — no
 # libruby DT_NEEDED (its absolute build-runner path dangles on user
@@ -53,7 +58,7 @@ prerelease_ruby =
   RUBY_PATCHLEVEL.negative? ||
   RUBY_DESCRIPTION.match?(/(?:preview|rc)\d*/)
 if prerelease_ruby && ENV["YEPTRIS_PRERELEASE_RUBY"] != "1"
-  abort "refusing to build the native_#{minor} bundle with the " \
+  abort "refusing to build the yeptris_native_#{minor} bundle with the " \
         "prerelease interpreter #{RUBY_DESCRIPTION}: a platform gem's " \
         "bundle for a released minor must be built by that minor's " \
         "released Ruby. Set YEPTRIS_PRERELEASE_RUBY=1 for a lane that " \
@@ -73,8 +78,8 @@ Dir.chdir(ext_dir) do
                      "DLDFLAGS=#{dld}")
   end
   abort "make failed under #{RUBY_VERSION}" unless success
-  so = Dir.glob("native_#{minor}.{so,bundle,dll}").first
-  abort "native bundle not produced under #{RUBY_VERSION}" unless so
+  so = Dir.glob("yeptris_native_#{minor}.{so,bundle,dll}").first
+  abort "yeptris_native_#{minor} bundle not produced under #{RUBY_VERSION}" unless so
   dest_dir = File.join(root, "lib", "yeptris")
   dest = File.join(dest_dir, File.basename(so))
   # The artifact must reference only this minor's Ruby DLL.
