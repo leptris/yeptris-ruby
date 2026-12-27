@@ -39,10 +39,22 @@ module Yeptris
           %w[libyeptris.dylib libyeptris.so libyeptris.dll]
             .map { |n| File.join(d, n) }
         },
-        # the flat lib/ layout (contract clause 1.3)
+        # the flat lib/ layout (contract clause 1.3). The Windows
+        # spellings are BOTH here because the shipped name is per leg
+        # (yeptris-ruby#528): the engine must ship under its IMPORT
+        # name — mingw ld records the DLL's internal export name in
+        # the bundle's import table, and the loader resolves an import
+        # by LOADED-MODULE BASE NAME first (then the search path: the
+        # ruby.exe dir, system dirs, cwd, PATH — never the gem's lib/).
+        # The mingw32 leg (Ruby <= 3.0, x64-mingw32) links
+        # libyeptris.dll (gcc keeps the lib prefix, the extconf links
+        # the DLL directly); the ucrt/MSVC legs record yeptris.dll.
+        # Only one of the two ever ships in a gem; the extra candidate
+        # is a no-op existence probe.
         File.expand_path("../libyeptris.dylib", __dir__),
         File.expand_path("../libyeptris.so", __dir__),
         File.expand_path("../libyeptris.dll", __dir__),
+        File.expand_path("../yeptris.dll", __dir__),
         "/usr/local/lib/libyeptris.dylib",
         "/usr/local/lib/libyeptris.so",
         "yeptris",

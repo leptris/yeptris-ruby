@@ -64,8 +64,12 @@ if [ -z "$LIB" ]; then
   LIB=$(cygpath -m "$LIB")
 elif [ "$IS_WINDOWS" = "1" ]; then
   # Windows (the leptris-ruby legs): the MSVC generator drops the lib
-  # prefix and stages in Release/; the gem vendors it AS
-  # libyeptris.dll — the ffi ladder's name.
+  # prefix and stages in Release/ — the engine's own name IS the name
+  # the gem ships (yeptris.dll), because it is the name the bundle's
+  # import table records (yeptris-ruby#528; see the staging block
+  # below). No libyeptris.dll alias here: the extconf links the DLL by
+  # its own path and stages a build-local lib-prefixed copy for mkmf's
+  # -lyeptris probe.
   cmake -B "$WORK/yeptris-c/build" -S "$WORK/yeptris-c" \
     -DBUILD_TESTING=OFF \
     -DYEPTRIS_BUILD_CLI=OFF -DYEPTRIS_BUILD_SHARED=ON
@@ -73,9 +77,6 @@ elif [ "$IS_WINDOWS" = "1" ]; then
   LIB="$WORK/yeptris-c/build/bin/Release/yeptris.dll"
   [ -f "$LIB" ] || LIB="$WORK/yeptris-c/build/src/Release/yeptris.dll"
   [ -f "$LIB" ] || LIB="$WORK/yeptris-c/build/src/yeptris.dll"
-  # extconf's libdir glob looks for libyeptris.* — alias the MSVC
-  # name beside it (mingw ld links the DLL directly)
-  cp "$LIB" "$(dirname "$LIB")/libyeptris.dll"
   # mkmf's Dir[] globs choke on the mixed separators Git-Bash hands
   # over (D:\a/_temp/...) — normalize to pure forward slashes
   LIB=$(cygpath -m "$LIB")
@@ -240,12 +241,32 @@ EXT="yeptris_native_${MINOR_US}.so"
 # tree + one bundle per supported minor. The engine binary stages in
 # the vendor tree (lib/yeptris/vendor/<platform>/, the loader's
 # candidate clause 1.2); on windows there is no vendor tree — the
-# DLL is gem-local flat (lib/libyeptris.dll, clause 1.3). The vendor
-# dir spelling is the LOADER's mapping (NativeLayout, the SSOT —
-# never a second list).
+# DLL is gem-local flat (lib/<the engine's own name>.dll, clause
+# 1.3). The vendor dir spelling is the LOADER's mapping (NativeLayout,
+# the SSOT — never a second list).
+#
+# THE WINDOWS IMPORT-NAME RULE (yeptris-ruby#528): the shipped engine
+# DLL's BASE NAME must equal the name in the bundles' import tables.
+# Windows resolves an import by LOADED-MODULE BASE NAME first and then
+# the search path (the ruby.exe dir, the system dirs, the cwd, PATH —
+# a gem's lib/ is never searched), so a renamed copy cannot satisfy an
+# import: ffi loads lib/<file>.dll by full path and the module's base
+# name is <file>.dll; the bundle's import of yeptris.dll then fails
+# LoadLibrary and lib/yeptris.rb's rescue LoadError silently drops
+# every Windows host onto the FFI ladder (the 0.6.120.0 ucrt gems
+# shipped lib/libyeptris.dll against import yeptris.dll — serialbench
+# 2026-12-27, 0.08-0.14x). mingw ld records the DLL's INTERNAL export
+# name, so the file name must follow the build: the ucrt/MSVC engine
+# is yeptris.dll, the mingw32 engine (gcc keeps the lib prefix, and
+# that leg's extconf links the DLL directly) is libyeptris.dll. Staged
+# under its OWN basename, never renamed.
+#
+# (The leptris gem's lib/libleptris.dll precedent does not apply: its
+# bundle imports no engine DLL.)
 if [ "$IS_WINDOWS" = "1" ]; then
   mkdir -p lib
-  cp "$LIB" lib/libyeptris.dll
+  cp "$LIB" "lib/$(basename "$LIB")"
+  echo "windows engine -> lib/$(basename "$LIB")"
 else
   # the platform string for diagnostics: RUBY_PLATFORM is a Ruby
   # constant, never a shell variable — referencing it under set -u
@@ -299,6 +320,39 @@ else
     fi
     echo "per-minor set complete: $expected"
   fi
+fi
+if [ "$IS_WINDOWS" = "1" ]; then
+  # The import-name gate (yeptris-ruby#528): every staged bundle's
+  # engine import must name a DLL that actually sits at lib/. The name
+  # lives in the PE import directory as plain ASCII, so the check needs
+  # no llvm/objdump — a bare byte scan of the bundle. This is the gate
+  # that would have refused 0.6.120.0's ucrt gems (import yeptris.dll,
+  # shipped lib/libyeptris.dll).
+  echo "::group::Verify the Windows engine import name"
+  shipped="$(basename "$LIB")"
+  for bundle in lib/yeptris/yeptris_native_*.so; do
+    [ -f "$bundle" ] || continue
+    imported="$(ruby -e '
+      bin = File.binread(ARGV[0])
+      # the engine is the only import whose name carries the gem stem
+      puts bin.scan(/[A-Za-z0-9_.+-]+\.dll/i).select { |n| n.downcase.include?("yeptris") }.uniq
+    ' "$bundle")"
+    if [ -z "$imported" ]; then
+      echo "ERROR: $bundle imports no yeptris*.dll — it cannot bind the engine (yeptris-ruby #528)" >&2
+      exit 1
+    fi
+    while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      if [ ! -f "lib/$name" ]; then
+        echo "ERROR: $bundle imports '$name' but lib/ ships '$shipped' — Windows resolves an import by LOADED-MODULE BASE NAME and never searches the gem's lib/, so this bundle can only LoadError (yeptris-ruby #528)" >&2
+        exit 1
+      fi
+      echo "$bundle -> $name OK (lib/$name shipped)"
+    done <<EOF
+$imported
+EOF
+  done
+  echo "::endgroup::"
 fi
 # macOS: publish VERSIONLESS (arm64-darwin, no kernel suffix) — the
 # -23 form only matched the build runner's exact darwin, so Tahoe

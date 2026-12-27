@@ -100,3 +100,15 @@ jobs:
             gem install /tmp/yeptris-plat.gem
           fi
           ruby scripts/gem_smoke.rb
+
+      # yeptris-ruby#528: gem_smoke.rb is the round-trip battery and
+      # asserts NO native load — the platform gems shipped a bundle for
+      # months that could only LoadError (lib/libyeptris.dll against
+      # import yeptris.dll on the ucrt legs) with every lane green. The
+      # artifact battery (scripts/gem-smoke.rb) carries the hard gate:
+      # the shipped engine must match the bundles' import name, and
+      # Yeptris::Native must be defined from the installed gem.
+      - name: The artifact battery (native materializer gate, #528)
+        if: matrix.platform
+        shell: bash
+        run: ruby scripts/gem-smoke.rb "$(ruby -ryeptris -e 'print Yeptris::VERSION')"

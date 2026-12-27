@@ -22,6 +22,31 @@ expected = ARGV[0] or raise "usage: ruby scripts/gem-smoke.rb <expected_version>
 require "yeptris"
 assert_eq(Yeptris::VERSION, expected, "version")
 
+# The engine binaries a platform gem ships, by the loader's own two
+# layouts (flat lib/ on windows, the vendor tree elsewhere).
+def shipped_engines(gem_dir)
+  (Dir[File.join(gem_dir, "lib", "*.dll")] +
+   Dir[File.join(gem_dir, "lib", "yeptris", "vendor", "*", "*")])
+    .select { |f| File.file?(f) }
+    .map { |f| f.delete_prefix(gem_dir + File::SEPARATOR) }
+end
+
+# The engine IMPORT names the shipped bundles record (yeptris-ruby#528).
+# A PE import directory stores the dependency's name as plain ASCII, so
+# a byte scan answers it with no llvm/objdump on the runner. Windows
+# resolves an import by LOADED-MODULE BASE NAME first and then the
+# search path (ruby.exe dir, system dirs, cwd, PATH — a gem's lib/ is
+# never searched), so a shipped engine whose FILE name differs from the
+# import name cannot be loaded by the bundle at all.
+def engine_imports(gem_dir)
+  Dir.glob(File.join(gem_dir, "lib", "yeptris", "yeptris_native_*.{bundle,so,dll}"))
+     .flat_map { |b| File.binread(b).scan(/[A-Za-z0-9_.+-]+\.dll/i) }
+     .select { |n| n.downcase.include?("yeptris") }
+     .uniq
+end
+
+windows_host = RbConfig::CONFIG["host_os"] =~ /mingw|mswin|windows/
+
 spec = Gem.loaded_specs["yeptris"]
 # the per-minor DOT-FREE bundles (the org native-layer contract
 # clause 2): yeptris_native_<major>_<minor>.{bundle,so,dll} at
@@ -30,9 +55,31 @@ spec = Gem.loaded_specs["yeptris"]
 if spec && Dir.glob(File.join(spec.gem_dir, "lib", "yeptris", "yeptris_native_*.{bundle,so,dll}")).any?
   # a platform gem carries bundles: THIS ruby's bundle MUST activate
   # (a silent fallback would ship the perf win dead — the
-  # libruby-link bug)
+  # libruby-link bug). DLEXT is "so" on windows (mkmf names the bundle
+  # yeptris_native_<minor>.so — DLL content, .so spelling), so the glob
+  # matches there too.
   dlext = RbConfig::CONFIG["DLEXT"]
   this_minor = RUBY_VERSION[/\A\d+\.\d+/].tr(".", "_")
+  staged = shipped_engines(spec.gem_dir)
+  imports = windows_host ? engine_imports(spec.gem_dir) : []
+  base_names = staged.map { |f| File.basename(f).downcase }
+  if windows_host && imports.any? { |n| !base_names.include?(n.downcase) }
+    # yeptris-ruby#528: 0.6.120.0's x64/aarch64-mingw-ucrt gems shipped
+    # lib/libyeptris.dll while every bundle imported yeptris.dll — the
+    # bundle's LoadLibrary could only fail, and lib/yeptris.rb's rescue
+    # LoadError dropped every Windows host onto the FFI ladder with no
+    # symptom but the number. Name the files, fail hard (warn only on
+    # the repo-lib face, where the checkout's dev build is the dev's).
+    msg = "SMOKE FAIL engine import mismatch: the bundles import " \
+          "#{imports.join(', ')} but the gem ships #{staged.join(', ')} " \
+          "(Windows resolves an import by loaded-module base name and " \
+          "never searches the gem's lib/ — yeptris-ruby#528)"
+    if ENV["YEPTRIS_SMOKE_REPO_LIB"]
+      warn "#{msg}; repo-lib face continues"
+    else
+      raise msg
+    end
+  end
   if Dir.glob(File.join(spec.gem_dir, "lib", "yeptris", "yeptris_native_#{this_minor}.#{dlext}")).any? &&
      !defined?(::Yeptris::Native)
     # DIAGNOSE before judging: re-run the loader's own require and
@@ -46,6 +93,8 @@ if spec && Dir.glob(File.join(spec.gem_dir, "lib", "yeptris", "yeptris_native_*.
     rescue LoadError, RuntimeError => e
       diag = "#{e.class}: #{e.message}"
     end
+    diag = "#{diag}; shipped engine: #{staged.join(', ')}; " \
+           "bundle imports: #{imports.join(', ')}"
     # the repo-lib face (spec/gem_smoke_spec.rb, YEPTRIS_SMOKE_REPO_LIB)
     # runs against a DEV-built bundle whose engine dependency lives
     # outside any loader path the gem controls: report, do not fail.

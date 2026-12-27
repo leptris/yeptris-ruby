@@ -14,9 +14,12 @@ vendored = File.join(gem_root, "vendor", "libyeptris")
 
 # the prebuilt probes ride the loader's candidate layouts (the org
 # native-layer contract clause 1): the platform gems' vendor tree,
-# then the flat lib/ spelling
+# then the flat lib/ spelling. BOTH Windows engine spellings: the gem
+# ships the DLL under its IMPORT name (yeptris-ruby#528) —
+# libyeptris.dll on the mingw32 leg, yeptris.dll on the ucrt/MSVC
+# legs (the name the bundle's import table records).
 prebuilt = Dir[File.join(gem_root, "lib", "yeptris", "vendor", "*", "libyeptris.*")] +
-           %w[libyeptris.so libyeptris.dylib libyeptris.dll]
+           %w[libyeptris.so libyeptris.dylib libyeptris.dll yeptris.dll]
              .map { |n| File.join(gem_root, "lib", n) }
 prebuilt = prebuilt.any? { |f| File.exist?(f) }
 

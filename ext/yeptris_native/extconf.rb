@@ -42,7 +42,13 @@ lib = ENV["YEPTRIS_LIB_PATH"]
 lib = nil unless lib && File.file?(lib)
 if lib.nil?
   vendor_libs = Dir[File.join(gem_root, "lib", "yeptris", "vendor", "*", "libyeptris.*")]
-  flat_libs = %w[libyeptris.so libyeptris.dylib libyeptris.dll]
+  # BOTH Windows spellings: the platform gem ships the engine under
+  # its IMPORT name (yeptris-ruby#528) — libyeptris.dll on the
+  # mingw32 leg (Ruby <= 3.0; gcc keeps the lib prefix and the extconf
+  # links the DLL directly), yeptris.dll on the ucrt/MSVC legs (the
+  # name mingw ld records in the bundle's import table). Only one of
+  # the two ships; the list probes both.
+  flat_libs = %w[libyeptris.so libyeptris.dylib libyeptris.dll yeptris.dll]
               .map { |n| File.join(gem_root, "lib", n) }
   lib = (vendor_libs + flat_libs).find { |f| File.exist?(f) }
 end
@@ -112,10 +118,33 @@ else
   # this bundle), so the image is already mapped under the same
   # soname/install name — the rpath only serves a standalone dlopen
   $LDFLAGS << " -Wl,-rpath,#{libdir}" if RUBY_PLATFORM =~ /linux|darwin/
+  # Windows + the no-lib-prefix DLL spelling (yeptris-ruby#528): mkmf
+  # probes with -lyeptris, and mingw ld's archive search looks for
+  # libyeptris.{dll.a,a,lib,dll} in $LIBPATH — the ucrt/MSVC engine
+  # ships as yeptris.dll (the IMPORT name the bundle must carry), so
+  # the lib-prefixed search can miss it. Stage a byte-identical
+  # build-local copy under the lib-prefixed name in the ext's OWN
+  # workdir (never shipped, never beside the engine) so the probe and
+  # the link stay on today's proven path. The copy's FILE name does
+  # not reach the import table: ld records the DLL's internal export
+  # name (yeptris.dll), which is the name the gem must ship.
+  if RUBY_PLATFORM =~ /mswin|mingw/
+    ext = File.extname(lib)
+    stem = File.basename(lib, ext)
+    unless stem.start_with?("lib")
+      alias_dir = File.join(Dir.pwd, "engine-link")
+      FileUtils.mkdir_p(alias_dir)
+      FileUtils.cp(lib, File.join(alias_dir, "lib#{stem}#{ext}"))
+      $LIBPATH << alias_dir
+    end
+  end
 
   if have_library("yeptris", "yep_json_string") && have_library("yeptris", "yeptris_visit_json")
     # Windows resolves DLL dependencies beside the loading module —
-    # install the dll beside the built bundle (lib/yeptris/)
+    # install the dll beside the built bundle (lib/yeptris/), under its
+    # OWN name: the base name must equal the import name the bundle
+    # just recorded (yeptris-ruby#528 — a rename here ships a bundle
+    # that can only LoadError)
     if RUBY_PLATFORM =~ /mswin|mingw/
       ($INSTALLFILES ||= []) << [lib, "$(RUBYARCHDIR)/yeptris"]
     end
