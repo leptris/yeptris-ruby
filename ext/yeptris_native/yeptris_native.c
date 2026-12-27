@@ -17,6 +17,8 @@
 #include <yeptris/tape.h>
 #include <yeptris/visit.h>
 
+#include "node.h" /* the direct-ABI traversal face (#522) — Init hook below */
+
 #define YEP_RB_MAX_DEPTH 1024
 
 static rb_encoding* utf8_enc;
@@ -662,6 +664,7 @@ RUBY_FUNC_EXPORTED void Init_native(void) {
     native_self_check();
     VALUE mYep = rb_define_module("Yeptris");
     VALUE mNat = rb_define_module_under(mYep, "Native");
+    yep_rb_init_node(mNat); /* Yeptris::Native.init_native_node (node.c, #522) */
     rb_define_singleton_method(mNat, "load_json", native_load_json, -1);
     rb_define_singleton_method(mNat, "cbor_load", native_cbor_load, -1);
     rb_define_singleton_method(mNat, "load", native_load, 2);
