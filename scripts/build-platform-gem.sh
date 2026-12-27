@@ -157,7 +157,14 @@ elif [ "$IS_WINDOWS" = "1" ]; then
 else
   DLD=""
   RPATH='$ORIGIN/../../..'
-  EXTRA="-Wl,-rpath,$RPATH"
+  # make EXPANDS `$O` in a command-line variable value: the shipped
+  # 0.6.120.0 x86_64-linux-musl native_3_4.so and aarch64-linux-gnu
+  # native_3_3.so carry the RUNPATH entry "RIGIN/../../.." (the bundle
+  # still loads because the loader's ffi_lib maps libyeptris first and
+  # the soname resolves — a standalone dlopen would not). `$$` survives
+  # make as `$`, and the single quotes keep the shell from expanding
+  # $ORIGIN before the linker sees it.
+  EXTRA="-Wl,-rpath,'\$\$ORIGIN/../../..'"
 fi
 YEPTRIS_LIB_PATH="$LIB" YEPTRIS_SRC="$WORK/yeptris-c/src" \
   YEPTRIS_RPATH="${RPATH:-}" ruby extconf.rb
