@@ -44,6 +44,9 @@ Gem::Specification.new do |spec|
   # under vendor/ + extensions that build them at install time (the
   # engine lands flat lib/, the bundle at its per-minor name).
   spec.files = Dir["lib/**/*.rb"] + Dir["lib/**/*.{so,dylib,dll,bundle}"] +
+               # the engine's SONAME alias (libyeptris.so.0 -> libyeptris.so)
+               # the bundle's DT_NEEDED resolves through the RUNPATH
+               Dir["lib/**/libyeptris.so.*"] +
                Dir["ext/**/*.{c,h,rb}"] +
                Dir["vendor/libyeptris/**/*"].select { |f| File.file?(f) } +
                %w[README.adoc]

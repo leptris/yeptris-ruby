@@ -248,6 +248,20 @@ module YeptrisRelease
     FileUtils.mkdir_p(dest_dir)
     dest = File.join(dest_dir, File.basename(lib))
     FileUtils.cp(lib, dest)
+    # The bundle's DT_NEEDED records the engine's SONAME
+    # (libyeptris.so.0) while the engine ships under its unversioned
+    # name. Stage the SONAME alias beside it so the bundle's
+    # $ORIGIN-relative RUNPATH resolves the dependency on every loader
+    # (musl resolves a DT_NEEDED by path only; glibc reused the
+    # ffi-preloaded engine's soname and hid the gap). A relative
+    # symlink keeps ONE inode: the loader dedupes the preloaded engine
+    # and the bundle's dependency as the same mapped object. RubyGems
+    # preserves symlinks (Gem::Package#add_files).
+    if dest.end_with?(".so")
+      alias_dest = "#{dest}.0"
+      FileUtils.rm_f(alias_dest)
+      File.symlink(File.basename(dest), alias_dest)
+    end
     dest
   end
 

@@ -55,7 +55,17 @@ else
   lib = Dir.glob(File.join(build, "**", "libyeptris.{so,dylib}")).first
   if ok && lib
     FileUtils.mkdir_p(File.join(gem_root, "lib"))
-    FileUtils.cp(lib, File.join(gem_root, "lib", File.basename(lib)))
+    dest = File.join(gem_root, "lib", File.basename(lib))
+    FileUtils.cp(lib, dest)
+    # ELF: the materializer bundle's DT_NEEDED names the engine's
+    # SONAME (libyeptris.so.0) — stage the alias beside the engine so
+    # the bundle's $ORIGIN/.. RUNPATH resolves it (musl resolves a
+    # DT_NEEDED by path only). Relative symlink = one inode.
+    if dest.end_with?(".so")
+      alias_dest = "#{dest}.0"
+      FileUtils.rm_f(alias_dest)
+      File.symlink(File.basename(dest), alias_dest)
+    end
     write_dummy_makefile("yeptris: built vendored libyeptris at gem install")
   else
     # a failed build must not abort the install — require-time raises

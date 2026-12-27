@@ -101,11 +101,36 @@ else
 
   libdir = File.dirname(lib)
   $LIBPATH << libdir
-  # the bundle must find libyeptris at require time; the loader's
-  # ffi_lib resolves the engine FIRST (yeptris.rb requires ffi before
-  # this bundle), so the image is already mapped under the same
-  # soname/install name — the rpath only serves a standalone dlopen
-  $LDFLAGS << " -Wl,-rpath,#{libdir}" if RUBY_PLATFORM =~ /linux|darwin/
+  # The bundle's DT_NEEDED is the engine's SONAME (libyeptris.so.0);
+  # the engine ships under the unversioned name with the SONAME alias
+  # staged beside it (rakelib/native.rake, ext/libyeptris/extconf.rb).
+  # glibc reused the ffi-preloaded engine by soname, which masked the
+  # rpath being the BUILD-time absolute dir: on musl the dependency is
+  # resolved by filesystem path only, the build dir is gone in the
+  # installed gem, and the require fell to the FFI ladder silently.
+  # Bake an $ORIGIN-relative RUNPATH from the bundle's installed dir
+  # (lib/yeptris/) to the engine dir whenever the engine sits inside
+  # this gem tree (platform gem: vendor/<platform>/, source gem: ..);
+  # a dev checkout keeps the absolute dir (engine outside the tree).
+  if RUBY_PLATFORM =~ /linux/
+    require "pathname"
+    bundle_dir = File.expand_path(File.join(gem_root, "lib", "yeptris"))
+    libdir_abs = File.expand_path(libdir)
+    gem_lib = File.expand_path(File.join(gem_root, "lib"))
+    in_gem = libdir_abs == gem_lib ||
+             libdir_abs.start_with?(gem_lib + File::SEPARATOR)
+    if in_gem && libdir_abs != bundle_dir
+      rel = Pathname.new(libdir_abs).relative_path_from(Pathname.new(bundle_dir)).to_s
+      # make eats a bare $O ($ORIGIN -> RIGIN, the build-platform-gem.sh
+      # lesson) and the shell would expand $ORIGIN as a variable: $$ and
+      # the single quotes carry the literal through make to the linker.
+      $LDFLAGS << " -Wl,-z,origin -Wl,-rpath,'$$ORIGIN/#{rel}'"
+    else
+      $LDFLAGS << " -Wl,-rpath,#{libdir}"
+    end
+  elsif RUBY_PLATFORM =~ /darwin/
+    $LDFLAGS << " -Wl,-rpath,#{libdir}"
+  end
 
   if have_library("yeptris", "yep_json_string") && have_library("yeptris", "yeptris_visit_json")
     # Windows resolves DLL dependencies beside the loading module —
