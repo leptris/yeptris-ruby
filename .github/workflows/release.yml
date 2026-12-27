@@ -305,10 +305,10 @@ jobs:
       # v1.350.0 / ruby-builder's ruby-4.1.0 release (2026-12-25);
       # the build script refuses a prerelease interpreter, so a train
       # that drifts back to a preview fails here instead of publishing
-      # a pre-final native_4_1. Windows has no Ruby 4.1 build in
+      # a pre-final yeptris_native_4_1. Windows has no Ruby 4.1 build in
       # setup-ruby (RubyInstaller publishes no 4.1 — ruby-builder's
       # ruby-4.1.0 ships darwin + ubuntu archives only), so the
-      # Windows gems carry no native_4_1 (4.1 Windows hosts ride the
+      # Windows gems carry no yeptris_native_4_1 (4.1 Windows hosts ride the
       # FFI ladder until it ships; the per-minor publish gate covers
       # the linux variants).
       - name: Per-minor native 4.1 (non-Windows)
@@ -420,7 +420,7 @@ jobs:
       #   libyeptris.so:                 x86_64 2.14 (the memcpy bump —
       #     "loads everywhere nokogiri does"), aarch64 2.17 (the
       #     port's baseline; aarch64 support landed in glibc 2.17)
-      #   lib/yeptris/native_<minor>.so: 2.17 on both (clock_gettime
+      #   lib/yeptris/yeptris_native_<minor>.so: 2.17 on both (clock_gettime
       #     moved librt->libc at 2.17; every supported Ruby minor
       #     needs 2.17+ itself, so a higher bind would silently drop
       #     those hosts onto the FFI ladder)
@@ -454,7 +454,7 @@ jobs:
           while IFS= read -r so; do
             max=$(strings "$so" | grep -oE 'GLIBC_2\.[0-9]+' | sort -uV | tail -1 || true)
             case "$so" in
-              */native_*.so) floor=$NATIVE_FLOOR; n_native=$((n_native + 1)) ;;
+              */yeptris_native_*.so) floor=$NATIVE_FLOOR; n_native=$((n_native + 1)) ;;
               *)           floor=$ENGINE_FLOOR; n_engine=$((n_engine + 1)) ;;
             esac
             if [ -z "$max" ]; then
@@ -468,7 +468,7 @@ jobs:
             fi
           done < <(find /tmp/gate-glibc -name '*.so')
           if [ "$n_engine" -lt 1 ] || [ "$n_native" -lt 1 ]; then
-            echo "::error::gate found no libyeptris.so / per-minor native_*.so in the gem (yeptris-ruby #404)"
+            echo "::error::gate found no libyeptris.so / per-minor yeptris_native_*.so in the gem (yeptris-ruby #404)"
             rc=1
           fi
           exit $rc
@@ -946,9 +946,9 @@ jobs:
             missing=""
             for m in $expected; do
               # the DOT-FREE per-minor name (the org native-layer
-              # contract clause 2): 3.4 -> native_3_4.so
+              # contract clause 2): 3.4 -> yeptris_native_3_4.so
               m_us=$(printf '%s' "$m" | tr "." "_")
-              [ -f "/tmp/pm/lib/yeptris/native_${m_us}.so" ] || missing="$missing $m"
+              [ -f "/tmp/pm/lib/yeptris/yeptris_native_${m_us}.so" ] || missing="$missing $m"
             done
             if [ -n "$missing" ]; then
               echo "::error::$name missing per-minor bundles:$missing (ruby#399)"

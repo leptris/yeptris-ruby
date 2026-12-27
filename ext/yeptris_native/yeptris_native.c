@@ -595,21 +595,27 @@ static void native_self_check(void) {
 }
 
 /* The per-minor init symbols (the org native-layer contract
- * clause 2): the DOT-FREE bundle name native_<major>_<minor>
- * makes MRI dlsym Init_native_<minor> from the basename cut at
- * the first dot. mkmf generates its own .def/exports listing
- * just Init_native, so the per-minor entries are exported here
+ * clause 2): the DOT-FREE bundle name yeptris_native_<major>_<minor>
+ * makes MRI dlsym Init_yeptris_native_<minor> from the basename cut
+ * at the first dot. The gem-name prefix is load-bearing: the old
+ * native_<major>_<minor> name resolved Init_native_<minor> — the
+ * same symbol leptris's and teptris's bundles export — and Ruby
+ * opens extensions RTLD_LAZY|RTLD_GLOBAL (ruby 3.4 dln.c:388), so on
+ * glibc the first-loaded gem's init won and Yeptris::Native stayed
+ * undefined (serialbench 2026-12-27). mkmf generates its own
+ * .def/exports listing just Init_yeptris_native from the target
+ * name, so the per-minor entries are exported here
  * (RUBY_FUNC_EXPORTED) and all route through the one
  * Init_native body — the moxml double-load lesson: two gems'
  * copies in one process re-running setup must stay idempotent,
  * which the AVAILABLE guard below already guarantees. */
-RUBY_FUNC_EXPORTED void Init_native_3_0(void);
-RUBY_FUNC_EXPORTED void Init_native_3_1(void);
-RUBY_FUNC_EXPORTED void Init_native_3_2(void);
-RUBY_FUNC_EXPORTED void Init_native_3_3(void);
-RUBY_FUNC_EXPORTED void Init_native_3_4(void);
-RUBY_FUNC_EXPORTED void Init_native_4_0(void);
-RUBY_FUNC_EXPORTED void Init_native_4_1(void);
+RUBY_FUNC_EXPORTED void Init_yeptris_native_3_0(void);
+RUBY_FUNC_EXPORTED void Init_yeptris_native_3_1(void);
+RUBY_FUNC_EXPORTED void Init_yeptris_native_3_2(void);
+RUBY_FUNC_EXPORTED void Init_yeptris_native_3_3(void);
+RUBY_FUNC_EXPORTED void Init_yeptris_native_3_4(void);
+RUBY_FUNC_EXPORTED void Init_yeptris_native_4_0(void);
+RUBY_FUNC_EXPORTED void Init_yeptris_native_4_1(void);
 RUBY_FUNC_EXPORTED void Init_native(void) {
     /* Declare the extension Ractor-aware (Ruby 3.0+, yeptris-ruby
      * Ractor campaign): without this every Native method raises
@@ -699,24 +705,28 @@ RUBY_FUNC_EXPORTED void Init_native(void) {
     if (shape != NULL && strcmp(shape, "natural") == 0) yep_rb_set_shape_mode(1);
 }
 /* The per-minor init entries (the org native-layer contract
- * clause 2): the DOT-FREE bundle name native_<major>_<minor>
- * makes MRI dlsym Init_native_<minor> from the basename cut at
- * the first dot. mkmf generates its own exports listing just
- * Init_native, so the per-minor entries are exported here and
- * all route through the one Init_native body — whose AVAILABLE
- * guard keeps a second init (two gems' copies in one process,
- * the #336 class) idempotent. The set covers SUPPORTED_MINORS
- * (3.3/3.4/4.0) plus the s390x 3.2 floor and one minor of
- * headroom; a minor outside the set raises the friendly
- * fallback warning instead. 3.0/3.1 ride along for the
- * windows mingw 3.0 leg — its mkmf generates a .def listing
- * Init_native_3_0 from the target name, and ld refuses to
- * export a symbol the object does not define ("cannot export
- * Init_native_3_0: symbol not defined", run 45397564333). */
-RUBY_FUNC_EXPORTED void Init_native_3_0(void) { Init_native(); }
-RUBY_FUNC_EXPORTED void Init_native_3_1(void) { Init_native(); }
-RUBY_FUNC_EXPORTED void Init_native_3_2(void) { Init_native(); }
-RUBY_FUNC_EXPORTED void Init_native_3_3(void) { Init_native(); }
-RUBY_FUNC_EXPORTED void Init_native_3_4(void) { Init_native(); }
-RUBY_FUNC_EXPORTED void Init_native_4_0(void) { Init_native(); }
-RUBY_FUNC_EXPORTED void Init_native_4_1(void) { Init_native(); }
+ * clause 2): the DOT-FREE bundle name yeptris_native_<major>_<minor>
+ * makes MRI dlsym Init_yeptris_native_<minor> from the basename cut
+ * at the first dot. The gem-name prefix is what makes the symbol
+ * unique across the tris gems (leptris and teptris ship
+ * Init_native_<minor>; a shared symbol under Ruby's RTLD_GLOBAL
+ * dlopen let the first-loaded gem's init win on glibc — serialbench
+ * 2026-12-27). mkmf generates its own exports listing just
+ * Init_yeptris_native from the target name, so the per-minor entries
+ * are exported here and all route through the one Init_native body —
+ * whose AVAILABLE guard keeps a second init (two gems' copies in one
+ * process, the #336 class) idempotent. The set covers SUPPORTED_MINORS
+ * (3.3/3.4/4.0/4.1) plus the s390x 3.2 floor; a minor outside the
+ * set raises the friendly fallback warning instead. 3.0/3.1 ride
+ * along for the windows mingw 3.0 leg — its mkmf generates a .def
+ * listing Init_yeptris_native_3_0 from the target name, and ld
+ * refuses to export a symbol the object does not define ("cannot
+ * export Init_yeptris_native_3_0: symbol not defined", the same
+ * class as run 45397564333). */
+RUBY_FUNC_EXPORTED void Init_yeptris_native_3_0(void) { Init_native(); }
+RUBY_FUNC_EXPORTED void Init_yeptris_native_3_1(void) { Init_native(); }
+RUBY_FUNC_EXPORTED void Init_yeptris_native_3_2(void) { Init_native(); }
+RUBY_FUNC_EXPORTED void Init_yeptris_native_3_3(void) { Init_native(); }
+RUBY_FUNC_EXPORTED void Init_yeptris_native_3_4(void) { Init_native(); }
+RUBY_FUNC_EXPORTED void Init_yeptris_native_4_0(void) { Init_native(); }
+RUBY_FUNC_EXPORTED void Init_yeptris_native_4_1(void) { Init_native(); }

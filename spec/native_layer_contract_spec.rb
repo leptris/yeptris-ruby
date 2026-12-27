@@ -152,15 +152,24 @@ RSpec.describe "the native-layer contract" do
   end
 
   describe "the per-minor DOT-FREE bundle naming" do
-    it "names the feature native_<major>_<minor> under yeptris/" do
+    it "names the feature yeptris_native_<major>_<minor> under yeptris/" do
       expect(Yeptris.native_bundle_feature)
-        .to eq("yeptris/native_#{RUBY_VERSION[/\A\d+\.\d+/].tr('.', '_')}")
+        .to eq("yeptris/yeptris_native_#{RUBY_VERSION[/\A\d+\.\d+/].tr('.', '_')}")
+    end
+
+    it "namespaces the feature with the gem name (the Init_ symbol is unique)" do
+      # serialbench 2026-12-27: the old native_<minor> feature resolved
+      # Init_native_<minor> — the same symbol leptris's and teptris's
+      # bundles export — and Ruby opens extensions RTLD_LAZY|
+      # RTLD_GLOBAL (ruby 3.4 dln.c:388), so on glibc the first-loaded
+      # gem's init won and Yeptris::Native stayed undefined.
+      expect(Yeptris.native_bundle_feature).to start_with("yeptris/yeptris_native_")
     end
 
     it "keeps the init-symbol basename dot-free (MRI cuts at the first dot)" do
       basename = File.basename(Yeptris.native_bundle_feature)
       expect(basename).not_to include(".")
-      expect(basename).to match(/\Anative_\d+_\d+\z/)
+      expect(basename).to match(/\Ayeptris_native_\d+_\d+\z/)
     end
   end
 
@@ -173,7 +182,9 @@ RSpec.describe "the native-layer contract" do
     # .so, DLEXT). The pipeline's name derivations (extconf target,
     # script stage path, loader feature) must agree, the script's CWD
     # must be the repo root before its existence checks, and the ext
-    # must export Init_native_<minor> for every minor a leg can name.
+    # must export Init_yeptris_native_<minor> for every minor a leg can
+    # name — the gem-namespaced symbol that cannot collide with
+    # leptris's/teptris's Init_native_<minor> under RTLD_GLOBAL.
 
     let(:extconf) { File.read(File.expand_path("../ext/yeptris_native/extconf.rb", __dir__)) }
     let(:script) { File.read(File.expand_path("../scripts/build-platform-gem.sh", __dir__)) }
@@ -183,7 +194,7 @@ RSpec.describe "the native-layer contract" do
     it "derives the extconf target minor exactly like NativeLayout" do
       # mkmf's target name IS the staged file name and the Init_ symbol
       expect(extconf).to include('minor = RUBY_VERSION[/\A\d+\.\d+/].tr(".", "_")')
-      expect(extconf).to include('create_makefile("yeptris/native_#{minor}")')
+      expect(extconf).to include('create_makefile("yeptris/yeptris_native_#{minor}")')
       expect(File.read(File.expand_path("../lib/yeptris/native_layout.rb", __dir__)))
         .to include('version[/\A\d+\.\d+/].tr(".", "_")')
     end
@@ -203,21 +214,29 @@ RSpec.describe "the native-layer contract" do
 
     it "stages the windows bundle under the mkmf-emitted name (no hardcoded .dll)" do
       expect(script).not_to include('BUNDLE="native_${MINOR_US}.dll"')
+      expect(script).not_to include('BUNDLE="yeptris_native_${MINOR_US}.dll"')
       expect(script).to include('BUNDLE="$ARTIFACT"')
     end
 
-    it "exports Init_native_<minor> for every SUPPORTED_MINORS member" do
+    it "exports Init_yeptris_native_<minor> for every SUPPORTED_MINORS member" do
       supported_minors.each do |m|
         m_us = m.tr(".", "_")
-        expect(ext_src).to include("void Init_native_#{m_us}(void) { Init_native(); }")
+        expect(ext_src).to include("void Init_yeptris_native_#{m_us}(void) { Init_native(); }")
       end
     end
 
-    it "exports the windows mingw 3.0 leg's Init_native_3_0" do
+    it "does NOT export the colliding Init_native_<minor> symbols" do
+      # serialbench 2026-12-27: leptris's and teptris's bundles export
+      # Init_native_<minor>; Ruby's RTLD_GLOBAL dlopen let the
+      # first-loaded gem's init run for the second require on glibc.
+      expect(ext_src).not_to match(/Init_native_[0-9]/)
+    end
+
+    it "exports the windows mingw 3.0 leg's Init_yeptris_native_3_0" do
       # mkmf generates the leg's .def from the target name; an export
       # the object does not define is an ld error ("cannot export
-      # Init_native_3_0: symbol not defined")
-      expect(ext_src).to include("void Init_native_3_0(void) { Init_native(); }")
+      # Init_yeptris_native_3_0: symbol not defined")
+      expect(ext_src).to include("void Init_yeptris_native_3_0(void) { Init_native(); }")
     end
   end
 
@@ -229,6 +248,14 @@ RSpec.describe "the native-layer contract" do
       # JSON-parse failure Ruby 3.0 hit under a 3.3-built ext)
       src = File.read(File.expand_path("../lib/yeptris.rb", __dir__))
       expect(src).not_to match(/require\s+["']yeptris\/native["']/)
+    end
+
+    it "never requires the old un-namespaced per-minor feature" do
+      # serialbench 2026-12-27: yeptris/native_<minor> resolved
+      # Init_native_<minor> — the symbol leptris's/teptris's bundles
+      # export (RTLD_GLOBAL let the first-loaded init win on glibc).
+      src = File.read(File.expand_path("../lib/yeptris.rb", __dir__))
+      expect(src).not_to match(/require\s+["']yeptris\/native_\d/)
     end
 
     it "stages nothing under the old per-minor DIRECTORY layout" do

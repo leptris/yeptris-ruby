@@ -12,7 +12,9 @@ require "tmpdir"
 
 RSpec.describe "native co-initialization" do
   it "loads a second copy of the ext without re-defining AVAILABLE" do
-    ext = $LOADED_FEATURES.grep(%r{yeptris/(?:3\.\d+/)?native\.(?:so|bundle|dll)$}).first
+    ext = $LOADED_FEATURES.grep(
+      %r{yeptris/(?:3\.\d+/)?(?:yeptris_)?native(?:_\d+_\d+)?\.(?:so|bundle|dll)$}
+    ).first
     skip "no prebuilt native ext loaded in this environment" unless ext
 
     Dir.mktmpdir do |dir|
