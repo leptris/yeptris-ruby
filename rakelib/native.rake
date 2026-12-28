@@ -237,6 +237,19 @@ module YeptrisRelease
       dest = File.join(root, "lib", "libyeptris.dll")
       FileUtils.mkdir_p(File.dirname(dest))
       FileUtils.cp(lib, dest)
+      # The materializer bundle's PE import names the engine by its
+      # MSVC export-table name (yeptris.dll — the export directory
+      # name survives the file being vendored as libyeptris.dll), and
+      # Windows resolves an extension's DLL dependencies beside the
+      # loading module (Ruby's LoadLibraryEx altered search path).
+      # The source gem gets this copy from the extconf's INSTALLFILES;
+      # the prebuilt platform gem only carried lib/libyeptris.dll, so
+      # the bundle's require raised LoadError and fell to the FFI
+      # ladder silently (verify-gems windows-x64/windows-arm on the
+      # shared release workflow, yeptris-ruby#531).
+      beside = File.join(root, "lib", "yeptris", "yeptris.dll")
+      FileUtils.mkdir_p(File.dirname(beside))
+      FileUtils.cp(lib, beside)
       return dest
     end
     dir = vendor_dir_current

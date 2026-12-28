@@ -178,7 +178,20 @@ RSpec.describe "the native-layer contract" do
     let(:extconf) { File.read(File.expand_path("../ext/yeptris_native/extconf.rb", __dir__)) }
     let(:script) { File.read(File.expand_path("../scripts/build-platform-gem.sh", __dir__)) }
     let(:ext_src) { File.read(File.expand_path("../ext/yeptris_native/yeptris_native.c", __dir__)) }
+    let(:rake) { File.read(File.expand_path("../rakelib/native.rake", __dir__)) }
     let(:supported_minors) { File.read(File.expand_path("../SUPPORTED_MINORS", __dir__)).split }
+
+    it "stages the windows engine beside the bundle under its PE import name" do
+      # the materializer's PE import names the engine by its MSVC
+      # export-table name (yeptris.dll — the export directory name
+      # survives the file being vendored as lib/libyeptris.dll), and
+      # Windows resolves an extension's DLL dependencies beside the
+      # loading module. A platform gem that shipped only
+      # lib/libyeptris.dll made every require fall to the FFI ladder
+      # (verify-gems windows-x64/windows-arm on the shared workflow).
+      expect(rake).to include('beside = File.join(root, "lib", "yeptris", "yeptris.dll")')
+      expect(rake).to include("FileUtils.cp(lib, beside)")
+    end
 
     it "derives the extconf target minor exactly like NativeLayout" do
       # mkmf's target name IS the staged file name and the Init_ symbol
