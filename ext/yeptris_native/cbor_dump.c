@@ -826,10 +826,17 @@ static int cd_map_canon(cb* b, VALUE h) {
     }
     b->depth++;
     for (size_t i = 0; i < n; i++) {
-        if (!cb_put(b, b->arena + recs[i].off, recs[i].len)) {
+        /* cd_value recurses: a nested canonical map pushes its own
+         * records and can REALLOC b->recs. Re-read the slot from the
+         * live array every iteration — a `recs = b->recs + rec_mark`
+         * cached across the recursion dangled once the nested map
+         * grew past recs_cap (the outer pairs then read freed memory:
+         * wrong keys/values, or a crash on a garbage offset). */
+        const cdkey* rec = &b->recs[rec_mark + i];
+        if (!cb_put(b, b->arena + rec->off, rec->len)) {
             return 0;
         }
-        if (!cd_value(b, recs[i].val)) {
+        if (!cd_value(b, rec->val)) {
             return 0;
         }
     }

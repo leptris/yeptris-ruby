@@ -157,7 +157,14 @@ elif [ "$IS_WINDOWS" = "1" ]; then
 else
   DLD=""
   RPATH='$ORIGIN/../../..'
-  EXTRA="-Wl,-rpath,$RPATH"
+  # make EXPANDS `$O` in a command-line variable value: the shipped
+  # 0.6.120.0 x86_64-linux-musl native_3_4.so and aarch64-linux-gnu
+  # native_3_3.so carry the RUNPATH entry "RIGIN/../../.." (the bundle
+  # still loads because the loader's ffi_lib maps libyeptris first and
+  # the soname resolves — a standalone dlopen would not). `$$` survives
+  # make as `$`, and the single quotes keep the shell from expanding
+  # $ORIGIN before the linker sees it.
+  EXTRA="-Wl,-rpath,'\$\$ORIGIN/../../..'"
 fi
 YEPTRIS_LIB_PATH="$LIB" YEPTRIS_SRC="$WORK/yeptris-c/src" \
   YEPTRIS_RPATH="${RPATH:-}" ruby extconf.rb
@@ -169,13 +176,14 @@ if [ "$IS_WINDOWS" = "1" ]; then
 else
   make LIBRUBYARG_SHARED= LIBRUBYARG_STATIC= DLDFLAGS="$DLD $EXTRA"
 fi
-# the DOT-FREE per-minor artifact the extconf names (contract clause 2)
+# the DOT-FREE per-minor artifact the extconf names (contract clause 2;
+# gem-namespaced — yeptris_native_<minor>, see the Windows block below)
 MINOR_US=$(ruby -e 'print RUBY_VERSION[/\A\d+\.\d+/].tr(".", "_")')
 ARTIFACT=""
-for cand in "native_${MINOR_US}.bundle" "native_${MINOR_US}.so" "native_${MINOR_US}.dll"; do
+for cand in "yeptris_native_${MINOR_US}.bundle" "yeptris_native_${MINOR_US}.so" "yeptris_native_${MINOR_US}.dll"; do
   [ -f "$cand" ] && ARTIFACT="$cand" && break
 done
-[ -n "$ARTIFACT" ] || { echo "ERROR: extconf produced no native_${MINOR_US} bundle" >&2; exit 1; }
+[ -n "$ARTIFACT" ] || { echo "ERROR: extconf produced no yeptris_native_${MINOR_US} bundle" >&2; exit 1; }
 echo "ext artifact: $ARTIFACT"
 otool -L "$ARTIFACT" 2>/dev/null | grep -q libruby && { echo "ERROR: libruby still referenced"; exit 1; }
 if [ "$IS_WINDOWS" != "1" ]; then
@@ -188,25 +196,28 @@ if [ "$IS_WINDOWS" = "1" ]; then
   # workflow builds them under each minor BEFORE this script runs —
   # refuse a Windows gem with none (the loud FFI fallback is per-minor
   # acceptable, never wholesale). DOT-FREE per-minor file names at
-  # lib/yeptris/ (native_<major>_<minor>.<dlext> — the org native-layer
-  # contract clause 2; MRI derives Init_native_3_4 from the basename
-  # cut at the first dot). mkmf names the Windows bundle
-  # native_<maj>_<min>.so (DLEXT — the RubyInstaller convention
-  # psych.so/json.so ride; DLL content, .so spelling), so the bundle
-  # is the ARTIFACT the extension group's ladder already found — a
-  # hardcoded .dll asked for a file mkmf never emits (run
-  # 45397564333's "no ext bundle native_3_3.dll built"); the packaging
-  # Ruby's own minor rides too (the workflow's per-minor steps cover
-  # the OTHERS; this build binds this Ruby's runtime). find, not
-  # ls|wc: pipefail aborts the assignment when ls matches nothing (the
-  # sixth leg run died at the verify with the gem fully built)
+  # lib/yeptris/ (yeptris_native_<major>_<minor>.<dlext> — the org
+  # native-layer contract clause 2; MRI derives Init_yeptris_native_3_4
+  # from the basename cut at the first dot; the gem-name prefix keeps
+  # the init symbol unique against leptris's/teptris's Init_native_
+  # <minor> under Ruby's RTLD_GLOBAL dlopen — serialbench 2026-12-27).
+  # mkmf names the Windows bundle yeptris_native_<maj>_<min>.so
+  # (DLEXT — the RubyInstaller convention psych.so/json.so ride;
+  # DLL content, .so spelling), so the bundle is the ARTIFACT the
+  # extension group's ladder already found — a hardcoded .dll asked
+  # for a file mkmf never emits (run 45397564333's "no ext bundle
+  # native_3_3.dll built"); the packaging Ruby's own minor rides too
+  # (the workflow's per-minor steps cover the OTHERS; this build binds
+  # this Ruby's runtime). find, not ls|wc: pipefail aborts the
+  # assignment when ls matches nothing (the sixth leg run died at the
+  # verify with the gem fully built)
   BUNDLE="$ARTIFACT"
-  [ -f "$BUNDLE" ] || { echo "ERROR: no ext bundle for native_${MINOR_US} built" >&2; exit 1; }
+  [ -f "$BUNDLE" ] || { echo "ERROR: no ext bundle for yeptris_native_${MINOR_US} built" >&2; exit 1; }
   cp "$BUNDLE" "../../lib/yeptris/$BUNDLE"
   echo "::group::Verify Windows native bundles"
-  count=$(find ../../lib/yeptris -maxdepth 1 -name 'native_*.*' 2>/dev/null | wc -l)
+  count=$(find ../../lib/yeptris -maxdepth 1 -name 'yeptris_native_*.*' 2>/dev/null | wc -l)
   if [ "$count" -lt 1 ]; then
-    echo "ERROR: no lib/yeptris/native_<minor>.* staged (expected the workflow's per-minor builds)" >&2
+    echo "ERROR: no lib/yeptris/yeptris_native_<minor>.* staged (expected the workflow's per-minor builds)" >&2
     exit 1
   fi
   echo "native bundles staged: $count"
@@ -218,11 +229,12 @@ echo "::group::Stage and build the platform gem"
 # (ext/yeptris_native/...), and the extension group above leaves the
 # CWD INSIDE ext/yeptris_native — checking before this cd asks for
 # ext/yeptris_native/ext/yeptris_native/<bundle> and fails every leg
-# (run 45397564333's "no ext bundle native_<minor>.bundle")
+# (run 45397564333's "no ext bundle native_<minor>.bundle" — the
+# pre-namespelling name)
 cd "$WORK/yeptris-ruby"
 MINOR_US=$(ruby -e 'print RUBY_VERSION[/\A\d+\.\d+/].tr(".", "_")')
-EXT="native_${MINOR_US}.so"
-[ -f "ext/yeptris_native/$EXT" ] || EXT="native_${MINOR_US}.bundle"
+EXT="yeptris_native_${MINOR_US}.so"
+[ -f "ext/yeptris_native/$EXT" ] || EXT="yeptris_native_${MINOR_US}.bundle"
 [ -f "ext/yeptris_native/$EXT" ] || { echo "ERROR: no ext bundle $EXT" >&2; exit 1; }
 # The org native-layer contract clause 3: platform gems = the vendor
 # tree + one bundle per supported minor. The engine binary stages in
@@ -260,7 +272,8 @@ else
   # POSIX stages per-minor DOT-FREE at lib/yeptris/ (contract clause
   # 2): the loader must never run an ext built for a different Ruby
   # minor (3.0 loading the 3.3 build = the JSON ParseError). The
-  # file NAME carries the minor (native_3_4.so → Init_native_3_4).
+  # file NAME carries the minor (yeptris_native_3_4.so →
+  # Init_yeptris_native_3_4).
   cp "ext/yeptris_native/$EXT" "lib/yeptris/$EXT"
   # ruby#399 publication contract: the gem tree must carry the
   # complete per-minor bundle set before packaging — a missing minor
@@ -276,12 +289,12 @@ else
     missing=""
     for m in $expected; do
       # DOT-FREE per-minor file name (contract clause 2): 3.4 ->
-      # native_3_4.<ext> at lib/yeptris/
+      # yeptris_native_3_4.<ext> at lib/yeptris/
       m_us=$(printf '%s' "$m" | tr "." "_")
-      [ -f "lib/yeptris/native_${m_us}.${EXT##*.}" ] || missing="$missing $m"
+      [ -f "lib/yeptris/yeptris_native_${m_us}.${EXT##*.}" ] || missing="$missing $m"
     done
     if [ -n "$missing" ]; then
-      echo "ERROR: incomplete per-minor set — missing:$missing (expected lib/yeptris/native_<minor>.${EXT##*.} for:$expected; ruby#399)" >&2
+      echo "ERROR: incomplete per-minor set — missing:$missing (expected lib/yeptris/yeptris_native_<minor>.${EXT##*.} for:$expected; ruby#399)" >&2
       exit 1
     fi
     echo "per-minor set complete: $expected"

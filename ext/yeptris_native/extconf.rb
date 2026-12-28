@@ -2,11 +2,17 @@
 
 # Builds the native JSON/CBOR materializer (yeptris-ruby#311) as the
 # per-minor DOT-FREE bundle the loader requires
-# (lib/yeptris/native_<major>_<minor>.<ext>; the org native-layer
-# contract clause 2). mkmf's target name IS the staged file name and
-# the Init_ symbol — native_3_4 resolves Init_native_3_4 — so a pure
-# (ruby-platform) gem's install lands the bundle exactly where the
-# loader looks, for the installing Ruby, ABI-correct on every minor.
+# (lib/yeptris/yeptris_native_<major>_<minor>.<ext>; the org
+# native-layer contract clause 2). mkmf's target name IS the staged
+# file name and the Init_ symbol — yeptris_native_3_4 resolves
+# Init_yeptris_native_3_4 — so a pure (ruby-platform) gem's install
+# lands the bundle exactly where the loader looks, for the installing
+# Ruby, ABI-correct on every minor. The GEM-NAME prefix keeps the
+# init symbol unique: the old native_3_4 target resolved
+# Init_native_3_4, the same symbol leptris's and teptris's bundles
+# export, and Ruby opens extensions RTLD_LAZY|RTLD_GLOBAL (ruby 3.4
+# dln.c:388), so the first-loaded gem's init won on glibc (serialbench
+# 2026-12-27).
 # Installs must NEVER fail: any miss (no engine binary, no headers,
 # no usable toolchain) degrades to a no-op Makefile and the FFI
 # ladder carries the load, exactly as today.
@@ -149,8 +155,10 @@ else
     $CFLAGS << " -O3 -fvisibility=hidden" unless RUBY_PLATFORM =~ /mswin|mingw/
     # the DOT-FREE per-minor target (contract clause 2): the file
     # name and the Init_ symbol in one — the loader's feature name
+    # (gem-namespaced: Init_yeptris_native_<minor> cannot collide
+    # with leptris's/teptris's Init_native_<minor> under RTLD_GLOBAL)
     minor = RUBY_VERSION[/\A\d+\.\d+/].tr(".", "_")
-    create_makefile("yeptris/native_#{minor}")
+    create_makefile("yeptris/yeptris_native_#{minor}")
   else
     write_dummy_makefile("yeptris: materializer link probe failed; the FFI ladder carries the load")
   end

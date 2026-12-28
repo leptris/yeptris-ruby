@@ -15,12 +15,17 @@ ext/yeptris_native/*.bundle.dSYM
 ext/yeptris_native/*.so
 ext/yeptris_native/*.dll
 # the per-minor DOT-FREE staged bundles (dev builds; platform gems
-# package them from the release legs)
+# package them from the release legs) — gem-namespaced since the
+# RTLD_GLOBAL Init collision fix (the old native_<minor> name kept
+# for older checkouts)
 lib/yeptris/native.bundle
 lib/yeptris/native.so
 lib/yeptris/native_*.bundle
 lib/yeptris/native_*.so
 lib/yeptris/native_*.dll
+lib/yeptris/yeptris_native_*.bundle
+lib/yeptris/yeptris_native_*.so
+lib/yeptris/yeptris_native_*.dll
 vendor/
 # the extconf-generated engine version header (a dev-tree build artifact)
 ext/yeptris_native/version.h

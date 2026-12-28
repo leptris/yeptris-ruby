@@ -308,7 +308,7 @@ module YeptrisRelease
       # A stale Makefile/objects from another ruby minor must never be
       # reused — the host cell reuses the checkout across minors.
       FileUtils.rm_f(["Makefile", "extconf.h", "version.h"])
-      (Dir["*.o"] + Dir["native_*.so"] + Dir["native_*.bundle"] + Dir["native_*.dll"])
+      (Dir["*.o"] + Dir["yeptris_native_*.so"] + Dir["yeptris_native_*.bundle"] + Dir["yeptris_native_*.dll"])
         .each { |f| FileUtils.rm_f(f) }
       env = { "YEPTRIS_LIB_PATH" => engine_lib, "YEPTRIS_SRC" => src_root }
       run_env(env, RbConfig.ruby, "extconf.rb")
@@ -330,22 +330,22 @@ module YeptrisRelease
         end
         run_env(env, "make", *make_args)
       end
-      artifact = Dir.glob(File.join(ext, "native_#{minor_us}.{so,bundle,dll}")).first
-      abort "extconf produced no native_#{minor_us} bundle under #{ext}" if artifact.nil?
+      artifact = Dir.glob(File.join(ext, "yeptris_native_#{minor_us}.{so,bundle,dll}")).first
+      abort "extconf produced no yeptris_native_#{minor_us} bundle under #{ext}" if artifact.nil?
       artifact
     end
   end
 
-  # The per-minor artifact must exist, export Init_native_<minor>, and
+  # The per-minor artifact must exist, export Init_yeptris_native_<minor>, and
   # carry no libruby reference (the Windows DLL export gate / dlopen
   # contract). Fails loudly otherwise.
   def verify_ext_artifact!(artifact)
     flat = minor_us
     base = File.basename(artifact)
-    unless base.start_with?("native_#{flat}.")
+    unless base.start_with?("yeptris_native_#{flat}.")
       abort "artifact #{base} does not carry this ruby's minor #{flat}"
     end
-    sym = "Init_native_#{flat}"
+    sym = "Init_yeptris_native_#{flat}"
     exported = ext_exports_symbol?(artifact, sym)
     unless exported
       abort "#{base} does not export #{sym} — the bundle would fail to load " \
@@ -496,7 +496,7 @@ module YeptrisRelease
     Dir.chdir(root) do
       missing = supported.minors_for(platform).reject do |m|
         flat = m.tr(".", "_")
-        !Dir.glob(File.join(root, "lib", "**", "native_#{flat}.*")).empty?
+        !Dir.glob(File.join(root, "lib", "**", "yeptris_native_#{flat}.*")).empty?
       end
       unless missing.empty?
         abort "#{platform}: missing per-minor bundles in lib/ for " \
@@ -526,7 +526,7 @@ module YeptrisRelease
       # still hold a prior rake compile's staged natives)
       spec.files = spec.files.reject do |f|
         f =~ %r{\Alib/libyeptris\.} ||
-          f =~ %r{\Alib/yeptris/native_\d+_\d+\.} ||
+          f =~ %r{\Alib/yeptris/(?:yeptris_)?native_\d+_\d+\.} ||
           f =~ %r{\Alib/yeptris/vendor/}
       end
       spec.extensions = ["ext/libyeptris/extconf.rb", "ext/yeptris_native/extconf.rb"]

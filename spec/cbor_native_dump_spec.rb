@@ -114,6 +114,29 @@ RSpec.describe "Yeptris::CBOR.dump (the native face, yeptris-ruby#514)",
       .not_to eq(::Yeptris::CBOR.dump(b, canonical: false))
   end
 
+  # The canonical key records live in the walk's shared scratch array.
+  # A nested canonical map appends its own records, which REALLOCs that
+  # array while the outer map is still iterating its pairs — the outer
+  # loop must re-read its slots from the live array. A slice cached
+  # across the recursion dangled once the nested map grew the array past
+  # its 16-record capacity (14+ entries under a 3-key outer map): the
+  # outer pairs then emitted freed memory — "b" => 1 and "c" => 2 came
+  # out as two false items and the engine's own decoder refused the bytes.
+  it "keeps the outer map's records live across a nested canonical map that grows the scratch" do
+    [13, 14, 15, 20, 40, 100].each do |ni|
+      inner = (1..ni).to_h { |i| ["k#{i}", i] }
+      outer = { "a" => inner, "b" => 1, "c" => 2 }
+      native, ref = both_routes(outer, true)
+      expect(native).to eq(ref), "nested=#{ni}"
+      expect(::Yeptris::CBOR.load(::Yeptris::CBOR.dump(outer))).to eq(outer)
+    end
+    # the record-shaped corpus: a rows list whose maps each push records
+    rows = { "rows" => (1..30).map { |i| { "id" => i, "name" => "n#{i}", "ok" => i.even? } },
+             "total" => 30, "page" => 1 }
+    expect(::Yeptris::CBOR.dump(rows)).to eq(dump_via_ffi_routes(rows, true))
+    expect(::Yeptris::CBOR.load(::Yeptris::CBOR.dump(rows))).to eq(rows)
+  end
+
   # The declined shapes: the ladder owns them, and its answer (bytes or
   # error) is unchanged by the native face being loaded.
   DECLINED = [
