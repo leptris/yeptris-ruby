@@ -99,8 +99,17 @@ else
     end
   end
 
+  require "pathname"
   libdir = File.dirname(lib)
-  $LIBPATH << libdir
+  # mkmf turns every $LIBPATH entry into `-L<dir> -Wl,-rpath,<dir>`
+  # (RPATHFLAG), which would bake the BUILD-time engine dir in as an
+  # absolute RUNPATH in the shipped bundle. A relative entry (the
+  # libpathflag \A\. branch) keeps the -L for the probe without the
+  # rpath; the bundle's own RUNPATH is set below.
+  rel_engine_dir =
+    Pathname.new(File.expand_path(libdir))
+            .relative_path_from(Pathname.new(File.expand_path(Dir.pwd))).to_s
+  $LIBPATH << (rel_engine_dir.start_with?(".") ? rel_engine_dir : "./#{rel_engine_dir}")
   # The bundle's DT_NEEDED is the engine's SONAME (libyeptris.so.0);
   # the engine ships under the unversioned name with the SONAME alias
   # staged beside it (rakelib/native.rake, ext/libyeptris/extconf.rb).
@@ -113,7 +122,6 @@ else
   # this gem tree (platform gem: vendor/<platform>/, source gem: ..);
   # a dev checkout keeps the absolute dir (engine outside the tree).
   if RUBY_PLATFORM =~ /linux/
-    require "pathname"
     bundle_dir = File.expand_path(File.join(gem_root, "lib", "yeptris"))
     libdir_abs = File.expand_path(libdir)
     gem_lib = File.expand_path(File.join(gem_root, "lib"))

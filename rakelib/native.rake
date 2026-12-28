@@ -303,11 +303,19 @@ module YeptrisRelease
         # PE has no lazy binding: the bundle links this minor's ruby DLL
         run_env(env, "make")
       else
-        dld = darwin? ? "-dynamic -bundle -undefined dynamic_lookup" : ""
         # clear libruby (its absolute build path dangles on user
-        # machines; Ruby symbols resolve from the loading interpreter)
-        run_env(env, "make", "LIBRUBYARG_SHARED=", "LIBRUBYARG_STATIC=",
-                "DLDFLAGS=#{dld}")
+        # machines; Ruby symbols resolve from the loading interpreter).
+        # NEVER override DLDFLAGS on linux: mkmf's recipe defines
+        # DLDFLAGS = $(ldflags) ..., and ldflags carries the extconf's
+        # $LDFLAGS — including the bundle's $ORIGIN RUNPATH. A
+        # DLDFLAGS= command-line override wipes it, leaving only the
+        # build-time absolute -rpath mkmf emits for $LIBPATH entries
+        # (the musl LoadError, yeptris-ruby#516).
+        make_args = ["LIBRUBYARG_SHARED=", "LIBRUBYARG_STATIC="]
+        if darwin?
+          make_args << "DLDFLAGS=-dynamic -bundle -undefined dynamic_lookup"
+        end
+        run_env(env, "make", *make_args)
       end
       artifact = Dir.glob(File.join(ext, "native_#{minor_us}.{so,bundle,dll}")).first
       abort "extconf produced no native_#{minor_us} bundle under #{ext}" if artifact.nil?
