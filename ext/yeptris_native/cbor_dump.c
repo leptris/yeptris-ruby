@@ -42,6 +42,9 @@
 /* The nesting bound: the marshal route's CM_MAX_DEPTH (from_marshal.c);
  * a deeper host is declined to the ladder, which owns the same bound. */
 #define YEP_CD_MAX_DEPTH 512
+/* canonical maps up to this width keep their key records on the C
+ * stack (the record-shaped common case: <= 5-8 pairs) */
+#define CD_LOCAL_RECS 8
 
 enum { YEP_CD_OK = 0, YEP_CD_DECLINE = 1, YEP_CD_NO_MEMORY = 2 };
 
@@ -224,10 +227,12 @@ static int cd_simple_of(const char* p, size_t len) {
 #define YEP_CD_STACK 512
 
 typedef struct {
-    uint32_t off; /* into the arena */
-    uint32_t len;
+    uint32_t off; /* into the arena (staged keys) */
+    uint32_t len; /* arena span length, or the text key's byte length */
     uint32_t seq; /* insertion index: the sort's stability tiebreak */
     VALUE val;    /* kept alive by the hash on the walk's stack */
+    VALUE key;    /* a plain T_STRING key sorted without arena staging
+                     (Qnil when the encoded key was staged in the arena) */
 } cdkey;
 
 typedef struct {
@@ -277,11 +282,7 @@ static void cb_release(cb* b) {
     }
 }
 
-static int cb_out_reserve(cb* b, size_t extra) {
-    size_t need = b->len + extra;
-    if (need <= b->capa) {
-        return 1;
-    }
+static JR_NOINLINE int cb_out_reserve_slow(cb* b, size_t need) {
     if (b->out == Qnil) {
         size_t capa = 4096;
         while (capa < need) {
@@ -309,6 +310,41 @@ static int cb_out_reserve(cb* b, size_t extra) {
     return 1;
 }
 
+/* The fast path is one compare in the caller (every scalar item
+ * reserves); only the buffer-type switch slows down into the grow. */
+static JR_INLINE int cb_out_reserve(cb* b, size_t extra) {
+    size_t need = b->len + extra;
+    if (!JR_UNLIKELY(need > b->capa)) {
+        return 1;
+    }
+    return cb_out_reserve_slow(b, need);
+}
+
+/* A run of up to 16 bytes is two overlapping loads and stores (the
+ * json_dump.c jb_put_run shape): most CBOR keys and short strings are
+ * shorter than a library memcpy call is worth. Caller reserved n. */
+static JR_INLINE void cb_put_run(char* d, const char* s, size_t n) {
+    if (n > 16) {
+        memcpy(d, s, n);
+    } else if (n >= 8) {
+        uint64_t a, z;
+        memcpy(&a, s, 8);
+        memcpy(&z, s + n - 8, 8);
+        memcpy(d, &a, 8);
+        memcpy(d + n - 8, &z, 8);
+    } else if (n >= 4) {
+        uint32_t a, z;
+        memcpy(&a, s, 4);
+        memcpy(&z, s + n - 4, 4);
+        memcpy(d, &a, 4);
+        memcpy(d + n - 4, &z, 4);
+    } else {
+        for (size_t k = 0; k < n; k++) {
+            d[k] = s[k];
+        }
+    }
+}
+
 static int cb_put(cb* b, const void* p, size_t n) {
     if (n == 0) {
         return 1;
@@ -316,7 +352,7 @@ static int cb_put(cb* b, const void* p, size_t n) {
     if (!cb_out_reserve(b, n)) {
         return 0;
     }
-    memcpy(b->ptr + b->len, p, n);
+    cb_put_run(b->ptr + b->len, (const char*)p, n);
     b->len += n;
     return 1;
 }
@@ -336,6 +372,21 @@ static int cb_put_head(cb* b, uint8_t mt, uint64_t arg) {
     size_t pos = 0;
     cd_put_head((uint8_t*)b->ptr + b->len, &pos, mt, arg);
     b->len += pos;
+    return 1;
+}
+
+/* A text item's head + payload in ONE reserve and write (the reserved
+ * diagnostic words are checked by the caller). Keys and string values
+ * are almost all shorter than 16 bytes: the run copy avoids a libc
+ * memcpy call per item. */
+static int cb_put_text_item(cb* b, const char* p, size_t n) {
+    if (!cb_out_reserve(b, 9 + n)) {
+        return 0;
+    }
+    size_t pos = 0;
+    cd_put_head((uint8_t*)b->ptr + b->len, &pos, 3, (uint64_t)n);
+    cb_put_run(b->ptr + b->len + pos, p, n);
+    b->len += pos + n;
     return 1;
 }
 
@@ -387,7 +438,10 @@ static size_t cb_val_hash(VALUE v) {
  * when newly inserted, -1 on memory failure. */
 static int cb_seen_add(cdset* s, VALUE v) {
     if (s->len * 2 >= s->cap) {
-        size_t ncap = s->cap ? s->cap * 4 : 128;
+        /* x8 growth: a document's container count jumps a magnitude at
+         * a time (medium 3k, large 30k) — the intermediate multiplies
+         * only paid rehashes and zeroed pages that were then freed */
+        size_t ncap = s->cap ? s->cap * 8 : 128;
         VALUE* nt = (VALUE*)calloc(ncap, sizeof(VALUE));
         if (nt == NULL) {
             return -1;
@@ -444,7 +498,7 @@ static int cd_put_text(cb* b, const char* p, size_t n) {
         }
         return cb_put_byte(b, 0xF8) && cb_put_byte(b, (uint8_t)sv);
     }
-    return cb_put_head(b, 3, n) && cb_put(b, p, n);
+    return cb_put_text_item(b, p, n);
 }
 
 /* A symbol spells ":name" (the YAMLTree scalar the per-node route emits). */
@@ -640,15 +694,64 @@ static int cd_key_arena(cb* b, VALUE k, uint32_t* off, uint32_t* len) {
 
 /* ---- the canonical map sort (s4.2.1: bytewise on encoded keys) -------- */
 
-static int cdkey_cmp(const cb* b, const cdkey* x, const cdkey* y) {
-    size_t m = x->len < y->len ? x->len : y->len;
-    int c = memcmp(b->arena + x->off, b->arena + y->off, m);
+/* Lexicographic compare of a text item's encoded bytes (head + payload)
+ * against an arena span, without materializing the head: the text key
+ * stays a Ruby String through the sort (the arena staging — a copy of
+ * every key of every map — measured the dump's largest cost). */
+static int cd_text_vs_arena_cmp(const char* sp, size_t sl, const uint8_t* ap, size_t al) {
+    uint8_t hdr[9];
+    size_t hpos = 0;
+    cd_put_head(hdr, &hpos, 3, (uint64_t)sl);
+    size_t tl = hpos + sl;
+    size_t m = tl < al ? tl : al;
+    size_t k = hpos < m ? hpos : m;
+    int c = memcmp(hdr, ap, k);
     if (c != 0) {
         return c;
     }
-    if (x->len != y->len) {
-        return x->len < y->len ? -1 : 1;
+    if (m > hpos) {
+        c = memcmp(sp, ap + hpos, m - hpos);
+        if (c != 0) {
+            return c;
+        }
     }
+    if (tl != al) {
+        return tl < al ? -1 : 1;
+    }
+    return 0;
+}
+
+static int cdkey_cmp(const cb* b, const cdkey* x, const cdkey* y) {
+    int c;
+    if (x->key != Qnil) {
+        if (y->key != Qnil) {
+            /* both plain text: the encoded head is monotone in the byte
+             * length (0x6n / 0x78 n / 0x79 nn / ...), then the payloads
+             * compare raw — the same bytes the arena copy would hold */
+            size_t xl = (size_t)x->len, yl = (size_t)y->len;
+            if (xl != yl) {
+                return xl < yl ? -1 : 1;
+            }
+            c = memcmp(RSTRING_PTR(x->key), RSTRING_PTR(y->key), xl);
+            if (c != 0) {
+                return c;
+            }
+            goto tiebreak;
+        }
+        c = cd_text_vs_arena_cmp(RSTRING_PTR(x->key), (size_t)x->len, b->arena + y->off, y->len);
+    } else if (y->key != Qnil) {
+        c = -cd_text_vs_arena_cmp(RSTRING_PTR(y->key), (size_t)y->len, b->arena + x->off, x->len);
+    } else {
+        size_t m = x->len < y->len ? x->len : y->len;
+        c = memcmp(b->arena + x->off, b->arena + y->off, m);
+        if (c == 0 && x->len != y->len) {
+            return x->len < y->len ? -1 : 1;
+        }
+    }
+    if (c != 0) {
+        return c;
+    }
+tiebreak:
     return x->seq < y->seq ? -1 : (x->seq > y->seq ? 1 : 0); /* stable */
 }
 
@@ -751,6 +854,8 @@ static int cd_pair_noncanon(VALUE key, VALUE val, VALUE arg) {
 
 typedef struct {
     cb* b;
+    cdkey* local; /* a small map's stack records; NULL = shared b->recs */
+    size_t n;     /* records written into local */
 } cd_key_arg;
 
 static int cd_pair_key(VALUE key, VALUE val, VALUE arg) {
@@ -759,22 +864,59 @@ static int cd_pair_key(VALUE key, VALUE val, VALUE arg) {
     if (b->err) {
         return ST_STOP;
     }
-    cdkey* rec = cb_rec_push(b);
-    if (rec == NULL) {
-        return ST_STOP;
+    VALUE kpart = Qnil;
+    uint32_t off = 0, len = 0;
+    /* Plain text keys (the common case) skip the arena: cdkey_cmp reads
+     * the String's own bytes and the emit writes head + payload once.
+     * Reserved diagnostic words keep the arena encoding — their simple
+     * head is not a text head. */
+    if (RB_TYPE_P(key, T_STRING)) {
+        if (!cd_str_encodings_ok(b, key)) {
+            b->err = YEP_CD_DECLINE;
+            return ST_STOP;
+        }
+        const char* sp = RSTRING_PTR(key);
+        size_t sl = (size_t)RSTRING_LEN(key);
+        if (sl > 0xFFFFFF00u) {
+            b->err = YEP_CD_DECLINE; /* the len field is 32-bit */
+            return ST_STOP;
+        }
+        if (cd_simple_of(sp, sl) < 0) {
+            kpart = key;
+            len = (uint32_t)sl;
+        }
     }
-    if (b->arena_len > 0xFFFFFFFFu - 10) {
-        b->err = YEP_CD_DECLINE;
-        return ST_STOP;
+    if (kpart == Qnil) {
+        if (b->arena_len > 0xFFFFFFFFu - 10) {
+            b->err = YEP_CD_DECLINE;
+            return ST_STOP;
+        }
+        uint32_t o, n;
+        if (!cd_key_arena(b, key, &o, &n)) {
+            return ST_STOP;
+        }
+        off = o;
+        len = n;
     }
-    uint32_t off, n;
-    if (!cd_key_arena(b, key, &off, &n)) {
-        b->nrecs--; /* the slot stays unwritten (the mark restores it) */
-        return ST_STOP;
+    cdkey* rec;
+    if (a->local != NULL) {
+        if (a->n >= CD_LOCAL_RECS) {
+            b->err = YEP_CD_DECLINE; /* the hash grew under the walk */
+            return ST_STOP;
+        }
+        rec = &a->local[a->n];
+        rec->seq = (uint32_t)a->n;
+        a->n++;
+    } else {
+        rec = cb_rec_push(b);
+        if (rec == NULL) {
+            return ST_STOP;
+        }
+        rec->seq = b->seq++;
     }
+    rec->key = kpart;
     rec->off = off;
-    rec->len = n;
-    rec->seq = b->seq++;
+    rec->len = len;
     rec->val = val;
     return ST_CONTINUE;
 }
@@ -803,19 +945,32 @@ static int cd_map_canon(cb* b, VALUE h) {
         rb_hash_foreach(h, cd_single_pair, (VALUE)b);
         return b->err == YEP_CD_OK;
     }
+    /* Small maps (the record-shaped majority) keep their key records
+     * on the stack: no scratch-array growth, and the slots stay put
+     * across the value recursion without the b->recs re-read. Wide
+     * maps use the shared heap scratch. */
+    cdkey local[CD_LOCAL_RECS];
+    int on_stack = count <= CD_LOCAL_RECS;
     size_t rec_mark = b->nrecs;
     size_t arena_mark = b->arena_len;
     cd_key_arg arg;
     arg.b = b;
+    arg.local = on_stack ? local : NULL;
+    arg.n = 0;
     rb_hash_foreach(h, cd_pair_key, (VALUE)&arg);
     if (b->err) {
         b->nrecs = rec_mark;
         b->arena_len = arena_mark;
         return 0;
     }
-    size_t n = b->nrecs - rec_mark;
-    cdkey* recs = b->recs + rec_mark;
-    cd_recs_sort(b, recs, n);
+    size_t n = on_stack ? arg.n : b->nrecs - rec_mark;
+    if (n != (size_t)count) {
+        b->err = YEP_CD_DECLINE; /* the hash changed under the walk */
+        b->nrecs = rec_mark;
+        b->arena_len = arena_mark;
+        return 0;
+    }
+    cd_recs_sort(b, on_stack ? local : b->recs + rec_mark, n);
     if (b->err) {
         b->nrecs = rec_mark;
         b->arena_len = arena_mark;
@@ -826,14 +981,19 @@ static int cd_map_canon(cb* b, VALUE h) {
     }
     b->depth++;
     for (size_t i = 0; i < n; i++) {
-        /* cd_value recurses: a nested canonical map pushes its own
-         * records and can REALLOC b->recs. Re-read the slot from the
-         * live array every iteration — a `recs = b->recs + rec_mark`
-         * cached across the recursion dangled once the nested map
-         * grew past recs_cap (the outer pairs then read freed memory:
-         * wrong keys/values, or a crash on a garbage offset). */
-        const cdkey* rec = &b->recs[rec_mark + i];
-        if (!cb_put(b, b->arena + rec->off, rec->len)) {
+        /* cd_value recurses: a nested canonical WIDE map can REALLOC
+         * the shared b->recs (kept in the b->recs branch below, re-read
+         * every iteration — a cached `recs` pointer dangled once the
+         * nested map grew past recs_cap: wrong keys/values, or a crash
+         * on a garbage offset). The stack records are stable. */
+        const cdkey* rec = on_stack ? &local[i] : &b->recs[rec_mark + i];
+        if (rec->key != Qnil) {
+            /* direct text key: head + payload, one write (the reserved
+             * words were staged, so no simple-ledger re-check here) */
+            if (!cb_put_text_item(b, RSTRING_PTR(rec->key), rec->len)) {
+                return 0;
+            }
+        } else if (!cb_put(b, b->arena + rec->off, rec->len)) {
             return 0;
         }
         if (!cd_value(b, rec->val)) {
