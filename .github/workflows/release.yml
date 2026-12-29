@@ -305,12 +305,12 @@ jobs:
       # v1.350.0 / ruby-builder's ruby-4.1.0 release (2026-12-25);
       # the build script refuses a prerelease interpreter, so a train
       # that drifts back to a preview fails here instead of publishing
-      # a pre-final yeptris_native_4_1. Windows has no Ruby 4.1 build in
-      # setup-ruby (RubyInstaller publishes no 4.1 — ruby-builder's
-      # ruby-4.1.0 ships darwin + ubuntu archives only), so the
-      # Windows gems carry no yeptris_native_4_1 (4.1 Windows hosts ride the
-      # FFI ladder until it ships; the per-minor publish gate covers
-      # the linux variants).
+      # a pre-final yeptris_native_4_1. RubyInstaller-4.1.0-1
+      # (2026-12-26) + setup-ruby v1.352.0 put the Windows 4.1 ucrt
+      # toolchain in reach too (yeptris-ruby#526), so the Windows legs
+      # build 4.1 the same way as 3.3/3.4/4.0 below — no cross-build
+      # dock image is involved (the running Ruby compiles its own
+      # bundle, matching the sibling teptris-ruby 0.3.39.6).
       - name: Per-minor native 4.1 (non-Windows)
         if: runner.os != 'Windows'
         uses: ruby/setup-ruby@v1
@@ -390,6 +390,22 @@ jobs:
         continue-on-error: true
       - name: Build native DLL 4.0
         if: runner.os == 'Windows' && (matrix.ruby-version || '3.3') != '4.0' && (matrix.ruby-version || '3.3') != '3.0'
+        shell: bash
+        run: cd "$YEP_RUBYREPO" && ruby ext/build_native_per_minor.rb
+      # Ruby 4.1 on the ucrt legs (yeptris-ruby#526): RubyInstaller-4.1.0-1
+      # (x64 + arm64) via setup-ruby v1.352.0. No continue-on-error on the
+      # setup — a missed 4.1 toolchain must fail the leg, not silently
+      # build the previous minor's bundle and ship a gem without 4.1
+      # (the 4.1 gem-smoke leg's abort-unless-native check is the second
+      # gate). The x64-mingw32 leg (ruby 3.0) stays 3.0-only.
+      - name: Per-minor native DLL 4.1 (Windows)
+        if: runner.os == 'Windows' && (matrix.ruby-version || '3.3') != '4.1' && (matrix.ruby-version || '3.3') != '3.0'
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.1'
+          bundler-cache: false
+      - name: Build native DLL 4.1
+        if: runner.os == 'Windows' && (matrix.ruby-version || '3.3') != '4.1' && (matrix.ruby-version || '3.3') != '3.0'
         shell: bash
         run: cd "$YEP_RUBYREPO" && ruby ext/build_native_per_minor.rb
 
@@ -940,9 +956,12 @@ jobs:
       # platforms onto FFI). Floor-limited platforms carry their
       # documented matrix subset: s390x (official bookworm images stop
       # at 3.2) and riscv64 (no bookworm variant; the trixie distro
-      # ruby is 3.3). darwin/mingw variants and the ruby platform are
-      # not gated here.
-      - name: Verify per-minor native completeness (linux variants)
+      # ruby is 3.3). The Windows variants carry their per-platform
+      # sets too (yeptris-ruby#526: x64-mingw-ucrt 3.3–4.1,
+      # aarch64-mingw-ucrt 3.4–4.1 — RubyInstaller-4.1.0-1 made the
+      # 4.1 ucrt bundle possible — and x64-mingw32 3.0 only);
+      # darwin variants and the ruby platform are not gated here.
+      - name: Verify per-minor native completeness (linux + windows variants)
         run: |
           set -euo pipefail
           shopt -s globstar nullglob
@@ -951,13 +970,16 @@ jobs:
           for gem in pkg/**/*.gem; do
             name=$(basename "$gem" .gem)
             case "$name" in
-              *linux*) ;;
+              *linux*|*mingw*) ;;
               *) continue ;;
             esac
             case "$name" in
-              *s390x*)   expected="3.2" ;;
-              *riscv64*) expected="3.3" ;;
-              *)         expected="$(cat SUPPORTED_MINORS)" ;;
+              *s390x*)              expected="3.2" ;;
+              *riscv64*)            expected="3.3" ;;
+              *aarch64-mingw-ucrt*) expected="3.4 4.0 4.1" ;;
+              *x64-mingw-ucrt*)     expected="3.3 3.4 4.0 4.1" ;;
+              *x64-mingw32*)        expected="3.0" ;;
+              *)                    expected="$(cat SUPPORTED_MINORS)" ;;
             esac
             rm -rf /tmp/pm && mkdir -p /tmp/pm
             tar xf "$gem" -C /tmp/pm data.tar.gz
@@ -981,7 +1003,7 @@ jobs:
             echo "::error::incomplete per-minor sets block publication (ruby#399)"
           fi
           if [ "$checked" -lt 1 ]; then
-            echo "::error::no linux platform gem found to gate (ruby#399)"
+            echo "::error::no linux/windows platform gem found to gate (ruby#399)"
             rc=1
           fi
           exit $rc

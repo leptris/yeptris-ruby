@@ -39,9 +39,16 @@ jobs:
           - { os: windows-latest,     platform: x64-mingw-ucrt,     ruby: "3.3" }
           - { os: windows-latest,     platform: x64-mingw-ucrt,     ruby: "3.4" }
           - { os: windows-latest,     platform: x64-mingw-ucrt,     ruby: "4.0" }
+          # Ruby 4.1 on Windows: RubyInstaller-4.1.0-1 + setup-ruby
+          # v1.352.0 (yeptris-ruby#526) — the ucrt gems carry
+          # yeptris_native_4_1.so, and the artifact battery's
+          # abort-unless-native check (YEPTRIS_REQUIRE_NATIVE=1)
+          # proves the 4.1 leg actually loads it.
+          - { os: windows-latest,     platform: x64-mingw-ucrt,     ruby: "4.1" }
           - { os: windows-latest,     platform: x64-mingw32,        ruby: "3.0" }
           - { os: windows-11-arm,     platform: aarch64-mingw-ucrt, ruby: "3.4" }
           - { os: windows-11-arm,     platform: aarch64-mingw-ucrt, ruby: "4.0" }
+          - { os: windows-11-arm,     platform: aarch64-mingw-ucrt, ruby: "4.1" }
     steps:
       - uses: actions/checkout@v4
 
@@ -111,4 +118,9 @@ jobs:
       - name: The artifact battery (native materializer gate, #528)
         if: matrix.platform
         shell: bash
+        env:
+          # yeptris-ruby#526: the Ruby 4.1 rows demand the per-minor
+          # native bundle loaded — abort-unless-native, not just a
+          # round-trip on the FFI ladder.
+          YEPTRIS_REQUIRE_NATIVE: ${{ matrix.ruby == '4.1' && '1' || '0' }}
         run: ruby scripts/gem-smoke.rb "$(ruby -ryeptris -e 'print Yeptris::VERSION')"

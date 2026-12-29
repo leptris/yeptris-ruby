@@ -111,6 +111,19 @@ if spec && Dir.glob(File.join(spec.gem_dir, "lib", "yeptris", "yeptris_native_*.
 end
 engine = defined?(::Yeptris::Native) ? "native+ffi" : "ffi"
 
+# yeptris-ruby#526: the Ruby 4.1 platform gems (Windows ucrt included,
+# since RubyInstaller-4.1.0-1) must ride the per-minor native bundle.
+# The release smoke legs set YEPTRIS_REQUIRE_NATIVE=1 on their 4.1
+# rows: an install that fell back to the FFI ladder (a missing 4_1
+# bundle, an engine import-name mismatch) fails the leg by name
+# instead of passing on the round trip.
+if ENV["YEPTRIS_REQUIRE_NATIVE"] == "1" &&
+   !(defined?(::Yeptris::Native) && ::Yeptris::Native.respond_to?(:load_json))
+  raise "SMOKE FAIL native materializer not riding on Ruby #{RUBY_VERSION} " \
+        "(#{RUBY_PLATFORM}): YEPTRIS_REQUIRE_NATIVE=1 demands the " \
+        "per-minor bundle (yeptris-ruby#526)"
+end
+
 # The co-load lane (serialbench 2026-12-27): the leptris gem ships its
 # own bundle exporting Init_native_<minor> (lib/leptris/xml/
 # native_<minor>.so), and Ruby opens extensions RTLD_LAZY|RTLD_GLOBAL
