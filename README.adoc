@@ -248,6 +248,19 @@ alias targets and `to_ruby` behave identically; `YEPTRIS_NODE_ROUTE=ffi`
 pins the FFI route in a bundle-present process (the parity specs and
 the referee `benchmark/native_node_walk.rb`).
 
+The Windows engine DLL ships under its IMPORT name — the name the
+bundles' PE import tables record, which is the engine's internal export
+name: `lib/yeptris.dll` on the ucrt/MSVC legs (Ruby 3.1+), and
+`lib/libyeptris.dll` on the mingw32 leg (Ruby 3.0; gcc keeps the `lib`
+prefix and that leg links the DLL directly). Windows resolves an import
+by loaded-module base name first and then the search path (the ruby.exe
+dir, the system dirs, the cwd, PATH) — a gem's `lib/` is never searched
+— so a renamed copy cannot satisfy a bundle's import and `require
+"yeptris"` silently drops onto the FFI ladder (yeptris-ruby#528: the
+0.6.120.0 ucrt gems shipped `lib/libyeptris.dll` against import
+`yeptris.dll`). The packaging script and the artifact smoke both gate
+on that equality.
+
 == Shipped beyond the original plan
 
 * **Ractor support** — the public surface works inside non-main

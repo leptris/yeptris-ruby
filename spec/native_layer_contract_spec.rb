@@ -64,9 +64,20 @@ RSpec.describe "the native-layer contract" do
 
     it "carries every flat spelling at lib/ (dylib, so, dll)" do
       dir = File.expand_path("../lib", __dir__)
-      %w[libyeptris.dylib libyeptris.so libyeptris.dll].each do |name|
+      %w[libyeptris.dylib libyeptris.so libyeptris.dll yeptris.dll].each do |name|
         expect(candidates).to include(File.join(dir, name))
       end
+    end
+
+    it "probes libyeptris.dll before yeptris.dll (the per-leg shipped name)" do
+      # yeptris-ruby#528: the Windows engine ships under its IMPORT name
+      # — libyeptris.dll on the mingw32 leg (Ruby <= 3.0), yeptris.dll
+      # on the ucrt/MSVC legs. Only one of the two ever ships; the
+      # order keeps the mingw32 spelling first.
+      dir = File.expand_path("../lib", __dir__)
+      flat = candidates.select { |c| c.to_s.start_with?(dir) }
+      expect(flat.index(File.join(dir, "libyeptris.dll")))
+        .to be < flat.index(File.join(dir, "yeptris.dll"))
     end
 
     it "resolves the vendor tree under lib/yeptris/vendor/<platform>" do
@@ -192,16 +203,14 @@ RSpec.describe "the native-layer contract" do
     let(:rake) { File.read(File.expand_path("../rakelib/native.rake", __dir__)) }
     let(:supported_minors) { File.read(File.expand_path("../SUPPORTED_MINORS", __dir__)).split }
 
-    it "stages the windows engine beside the bundle under its PE import name" do
-      # the materializer's PE import names the engine by its MSVC
-      # export-table name (yeptris.dll — the export directory name
-      # survives the file being vendored as lib/libyeptris.dll), and
-      # Windows resolves an extension's DLL dependencies beside the
-      # loading module. A platform gem that shipped only
-      # lib/libyeptris.dll made every require fall to the FFI ladder
-      # (verify-gems windows-x64/windows-arm on the shared workflow).
-      expect(rake).to include('beside = File.join(root, "lib", "yeptris", "yeptris.dll")')
-      expect(rake).to include("FileUtils.cp(lib, beside)")
+    it "stages the windows engine under its own name (the bundles' import name; no rename)" do
+      # yeptris-ruby#528: the DLL's base name must equal the import name
+      # recorded in the bundles (ld records the DLL's internal export
+      # name: yeptris.dll on the ucrt/MSVC legs, libyeptris.dll on the
+      # mingw32 leg). The staged file keeps that basename; the rakelib
+      # never aliases to libyeptris.dll nor adds a beside-the-bundle copy.
+      expect(rake).to include("dest = File.join(root, \"lib\", File.basename(lib))")
+      expect(rake).not_to include('File.join(root, "lib", "libyeptris.dll")')
     end
 
     it "derives the extconf target minor exactly like NativeLayout" do
@@ -250,6 +259,92 @@ RSpec.describe "the native-layer contract" do
       # the object does not define is an ld error ("cannot export
       # Init_yeptris_native_3_0: symbol not defined")
       expect(ext_src).to include("void Init_yeptris_native_3_0(void) { Init_native(); }")
+    end
+  end
+
+  describe "the Windows engine import-name rule (yeptris-ruby#528)" do
+    # Windows resolves a DLL import by LOADED-MODULE BASE NAME first and
+    # then the search path (the ruby.exe dir, the system dirs, the cwd,
+    # PATH) — a gem's lib/ is never searched. mingw ld records the
+    # engine's INTERNAL export name in the bundle's import table, so the
+    # shipped engine's FILE name must equal it: 0.6.120.0's
+    # x64/aarch64-mingw-ucrt gems shipped lib/libyeptris.dll against
+    # import yeptris.dll, the bundle's LoadLibrary could only fail, and
+    # lib/yeptris.rb's rescue LoadError dropped every Windows host onto
+    # the FFI ladder in silence (serialbench 2026-12-27: 0.08-0.14x with
+    # the FFI-ladder allocation signature).
+
+    let(:script) { File.read(File.expand_path("../scripts/build-platform-gem.sh", __dir__)) }
+    let(:native_extconf) { File.read(File.expand_path("../ext/yeptris_native/extconf.rb", __dir__)) }
+    let(:engine_extconf) { File.read(File.expand_path("../ext/libyeptris/extconf.rb", __dir__)) }
+    let(:smoke) { File.read(File.expand_path("../scripts/gem-smoke.rb", __dir__)) }
+    let(:release) { File.read(File.expand_path("../.github/workflows/release.yml", __dir__)) }
+    let(:ci) { File.read(File.expand_path("../.github/workflows/ci.yml", __dir__)) }
+
+    it "stages the engine under its own basename, never renamed" do
+      # the build's own name IS the import name: yeptris.dll on the
+      # ucrt/MSVC legs, libyeptris.dll on the mingw32 leg (gcc keeps the
+      # prefix and that leg's extconf links the DLL directly)
+      expect(script).to include('cp "$LIB" "lib/$(basename "$LIB")"')
+      expect(script).not_to include('cp "$LIB" lib/libyeptris.dll')
+      expect(script).not_to include('cp "$LIB" "$(dirname "$LIB")/libyeptris.dll"')
+    end
+
+    it "refuses a bundle whose engine import names no shipped file" do
+      # the gate that would have refused 0.6.120.0's ucrt gems: a bare
+      # byte scan of the PE import directory (plain ASCII) — no
+      # llvm/objdump on the runner
+      expect(script).to include("Verify the Windows engine import name")
+      expect(script).to include("yeptris-ruby #528")
+    end
+
+    it "teaches both extconfs the import-name spelling" do
+      expect(native_extconf).to include("%w[libyeptris.so libyeptris.dylib libyeptris.dll yeptris.dll]")
+      expect(engine_extconf).to include("%w[libyeptris.so libyeptris.dylib libyeptris.dll yeptris.dll]")
+    end
+
+    it "links the no-lib-prefix DLL without renaming the engine" do
+      # mkmf probes -lyeptris; the extconf stages its own lib-prefixed
+      # copy in the ext's workdir rather than an alias beside the engine
+      expect(native_extconf).to include('File.join(Dir.pwd, "engine-link")')
+      expect(native_extconf).not_to match(/FileUtils\.cp\(lib, File\.dirname\(lib\)/)
+    end
+
+    it "hands the release legs the engine by its real name" do
+      expect(release).to include('echo "YEPTRIS_LIB_PATH=$(cygpath -m "$LIB")" >> "$GITHUB_ENV"')
+      expect(release).not_to include('cp "$LIB" "$(dirname "$LIB")/libyeptris.dll"')
+      expect(release).not_to include("$(dirname \"$LIB\")/libyeptris.dll")
+    end
+
+    it "fails the release smoke instead of echoing over it" do
+      # the old `test -f gempath && smoke-gem.sh ... || echo "no platform
+      # gem this run"` chained a FAILED smoke into the same echo, so
+      # "the native materializer did not ride" stayed green for months
+      expect(release).not_to include('|| echo "no platform gem this run"')
+      expect(release).to include('if [ ! -f "$RUNNER_TEMP/pgem/gempath" ]; then')
+      expect(release).to include('scripts/smoke-gem.sh "$(cut -d= -f2 "$RUNNER_TEMP/pgem/gempath")" "$(pwd)"')
+      # the smoke must self-locate the SHIPPED engine: an inherited
+      # YEPTRIS_LIB_PATH loads the build tree's copy and the gem could
+      # ship any file name
+      expect(release).to include("unset YEPTRIS_LIB_PATH")
+    end
+
+    it "gates the artifact smoke on the import name (hard, named files)" do
+      expect(smoke).to include("SMOKE FAIL engine import mismatch")
+      expect(smoke).to include("shipped_engines(spec.gem_dir)")
+      # the repo-lib face stays warn-only (a dev-built bundle's engine
+      # dependency lives outside the gem's loader paths)
+      expect(smoke).to include('if ENV["YEPTRIS_SMOKE_REPO_LIB"]')
+    end
+
+    it "runs a Windows lane that loads the bundle from the gem layout" do
+      # the spec lanes build no Windows ext at all — the proof builds it
+      # for the running Ruby and asserts Yeptris::Native from a fresh
+      # process with no YEPTRIS_LIB_PATH
+      proof = File.expand_path("../scripts/win-native-proof.sh", __dir__)
+      expect(File.exist?(proof)).to be(true)
+      expect(File.read(proof)).to include("unset YEPTRIS_LIB_PATH")
+      expect(ci).to include('bash scripts/win-native-proof.sh "$YEPTRIS_LIB" "$(pwd)"')
     end
   end
 

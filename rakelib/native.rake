@@ -201,10 +201,11 @@ module YeptrisRelease
                  File.join(build, "src", "Release", "libyeptris.dll")]
         hit = cands.find { |c| File.file?(c) }
         return nil if hit.nil?
-        # mkmf's libdir glob looks for libyeptris.* — alias the MSVC name
-        aliased = File.join(File.dirname(hit), "libyeptris.dll")
-        FileUtils.cp(hit, aliased) unless File.exist?(aliased)
-        aliased
+        # yeptris-ruby#528: never rename the DLL — its own basename
+        # (yeptris.dll for the MSVC generator) is the name the bundle's
+        # import table records; the extconf stages a build-local
+        # lib-prefixed copy for the mkmf probe itself.
+        hit
       else
         [File.join(build, "src", "libyeptris.dll"),
          File.join(build, "src", "Release", "libyeptris.dll"),
@@ -234,22 +235,15 @@ module YeptrisRelease
   # Windows (contract clause 1.2 / 1.3). Returns the staged path.
   def stage_engine!(lib)
     if windows?
-      dest = File.join(root, "lib", "libyeptris.dll")
+      # yeptris-ruby#528: the shipped engine DLL's base name must equal
+      # the name in the bundles' import tables (Windows resolves an
+      # import by loaded-module base name first). ld records the DLL's
+      # INTERNAL export name — yeptris.dll for the ucrt/MSVC engine,
+      # libyeptris.dll for the mingw32 engine — so stage under its own
+      # basename, never rename.
+      dest = File.join(root, "lib", File.basename(lib))
       FileUtils.mkdir_p(File.dirname(dest))
-      FileUtils.cp(lib, dest)
-      # The materializer bundle's PE import names the engine by its
-      # MSVC export-table name (yeptris.dll — the export directory
-      # name survives the file being vendored as libyeptris.dll), and
-      # Windows resolves an extension's DLL dependencies beside the
-      # loading module (Ruby's LoadLibraryEx altered search path).
-      # The source gem gets this copy from the extconf's INSTALLFILES;
-      # the prebuilt platform gem only carried lib/libyeptris.dll, so
-      # the bundle's require raised LoadError and fell to the FFI
-      # ladder silently (verify-gems windows-x64/windows-arm on the
-      # shared release workflow, yeptris-ruby#531).
-      beside = File.join(root, "lib", "yeptris", "yeptris.dll")
-      FileUtils.mkdir_p(File.dirname(beside))
-      FileUtils.cp(lib, beside)
+      FileUtils.cp(lib, dest) unless File.expand_path(lib) == File.expand_path(dest)
       return dest
     end
     dir = vendor_dir_current
@@ -282,9 +276,10 @@ module YeptrisRelease
   # ran in this workspace — first-minor docker container or host cell).
   def staged_engine_lib
     if windows?
-      p = File.join(root, "lib", "libyeptris.dll")
-      return p if File.file?(p)
-
+      %w[yeptris.dll libyeptris.dll].each do |n|
+        p = File.join(root, "lib", n)
+        return p if File.file?(p)
+      end
       return nil
     end
     dir = vendor_dir_current
