@@ -30,14 +30,20 @@ module Yeptris
     # against JSON Schema draft 2020-12 (schema bytes or a compiled
     # Yeptris::Validation::Schema).
     #
+    # as: decodes into instances of a Yeptris::Typed::Model class over
+    # the plan face (yeptris-ruby#524; the Document.load spelling) —
+    # `YAML.load(yaml, as: Order)`.
+    #
     # This surface keeps the Psych contract for EVERY input — including
     # JSON-shaped ones (`{"a": [1,]}` is legal flow YAML; `"1e3"` is a
     # Psych String). Strict RFC 8259 semantics live on Yeptris::JSON
     # (TODO.restructure/31): defaults follow proof, not benchmarks.
-    def load(yaml, schema: :compat_11, validate: nil, json_schema: nil)
+    def load(yaml, schema: :compat_11, validate: nil, json_schema: nil, as: nil)
       yaml = Yeptris.read_input(yaml)
       yaml = yaml.to_s
       _assert_valid(yaml, validate, json_schema) if validate || json_schema
+      return ::Yeptris::Typed.load(yaml, as: as, schema: schema) if as
+
       docs = _drain_all(yaml, schema)
       docs.empty? ? nil : docs.first
     end

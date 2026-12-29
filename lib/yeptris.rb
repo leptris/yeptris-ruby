@@ -136,6 +136,7 @@ module Yeptris
   autoload :CBOR, "yeptris/cbor"
   autoload :Plan, "yeptris/plan"
   autoload :Events, "yeptris/events"
+  autoload :Typed, "yeptris/typed"
   autoload :NativeLayout, "yeptris/native_layout"
 end
 

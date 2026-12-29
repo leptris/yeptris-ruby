@@ -94,6 +94,15 @@ class Yeptris::Document
     wrap_schema(doc, :core_12, json) # strict JSON is core by construction
   end
 
+  # Typed decode (yeptris-ruby#524): loads +yaml+ into instances of
+  # +as+ over the plan face (Yeptris::Typed.load). A root sequence of
+  # mappings decodes to an Array of instances, a single mapping to one
+  # instance, an empty stream to nil. +schema+ defaults to :compat_11
+  # (Yeptris::YAML.load's default — the object-graph route's typing).
+  def self.load(yaml, as:, schema: :compat_11)
+    ::Yeptris::Typed.load(yaml, as: as, schema: schema)
+  end
+
   # An empty document for from-scratch construction (TODO.impl/11 p3).
   # schema: :compat_11 types its plain scalars through the Psych-
   # compatible resolver — the dump faces build with it so a host String
