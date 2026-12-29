@@ -275,6 +275,28 @@ the block to end the walk early).
   rec.finish.each { |ev| ... }
   rec.close
 
+=== Typed decode over the plan face (yeptris-ruby#524)
+
+A class including `Yeptris::Typed::Model` declares its fields with
+`.field`; `Yeptris::Document.load(yaml, as: Order)` (or
+`Yeptris::YAML.load(yaml, as: Order)`) parses the DOM and projects it
+through the compiled plan face — typed columns in one C pass, no
+intermediate Hash tree, keys outside the declared fields never
+allocated. A model with a field the plan cannot express (e.g.
+`:timestamp`, `:list`, a nested class) or a shape the plan cannot walk
+falls back to materialization with identical instances (the referee is
+`benchmark/typed_decode.rb`).
+
+  class Order
+    include Yeptris::Typed::Model
+    field :id, :int
+    field :name, :str
+    field :total, :float, default: 0.0
+    field :paid, :bool, default: false
+  end
+
+  orders = Yeptris::Document.load(yaml, as: Order)
+
 == Shipped beyond the original plan
 
 * **Ractor support** — the public surface works inside non-main
