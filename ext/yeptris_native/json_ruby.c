@@ -1023,7 +1023,15 @@ double yep_rb_scan_time(const char* p, size_t len, int n) {
  * which Tape#columns guarantees from the Ruby side. The string shapes
  * are the token cache's: short strings through the cache (shared,
  * frozen — the column face's pinned shape), escapes decoded through
- * yep_finish_double_into. */
+ * yep_finish_double_into.
+ *
+ * Scratch lifetime (yeptris-ruby#525 — the 2026-12-27 binding memory
+ * audit): the ivals/dvals scratch and the escape scratch are plain
+ * malloc/realloc blocks, so a raise out of any allocation inside the
+ * loops (NoMemoryError from rb_ary_push / rb_enc_str_new /
+ * rb_cstr_to_inum) unwound past the trailing free and leaked them —
+ * an OOM-only class, low severity, real. Each helper runs its body
+ * under rb_ensure so EVERY exit frees (the #520 discipline). */
 
 static size_t jr_tape_count_kind(const yeptris_json_tape* t, uint8_t k) {
     size_t n = 0;
@@ -1048,19 +1056,33 @@ static void jr_tape_convert(yeptris_json_tape* t, int64_t* iv, double* dv) {
         return;
     }
     if (yeptris_tape_convert(t, 0, n, iv, dv) == SIZE_MAX) {
-        free(iv);
-        free(dv);
+        /* the caller's rb_ensure releases iv/dv (yeptris-ruby#525) */
         rb_raise(rb_path2class("Yeptris::JSON::Tape::Error"), "yeptris: tape convert failed");
     }
 }
 
-VALUE yep_rb_tape_ints(yeptris_json_tape* t, const char* p) {
+/* The column read's state; the ensure proc reads the scratch pointer
+ * back from here so a raise mid-loop cannot leak it. */
+typedef struct {
+    yeptris_json_tape* t;
+    const char* p;
+    VALUE ary;
+    void* scratch;
+} tape_col;
+
+static VALUE tape_col_ensure(VALUE arg) {
+    tape_col* c = (tape_col*)arg;
+    free(c->scratch);
+    c->scratch = NULL;
+    return Qnil;
+}
+
+static VALUE tape_ints_body(VALUE arg) {
+    tape_col* c = (tape_col*)arg;
+    yeptris_json_tape* t = c->t;
+    const char* p = c->p;
+    int64_t* iv = (int64_t*)c->scratch;
     size_t n = t->count;
-    VALUE ary = rb_ary_new_capa((long)jr_tape_count_kind(t, YEP_T_INT));
-    if (n == 0) {
-        return ary;
-    }
-    int64_t* iv = (int64_t*)jr_tape_scratch(n);
     jr_tape_convert(t, iv, NULL);
     /* any integer text beyond int64: every INT rebuilds from its span
      * (exact Bignum, JSON.parse parity — int_min is convert's discovery) */
@@ -1071,50 +1093,69 @@ VALUE yep_rb_tape_ints(yeptris_json_tape* t, const char* p) {
             continue;
         }
         if (!exact) {
-            rb_ary_push(ary, LL2NUM(iv[i]));
+            rb_ary_push(c->ary, LL2NUM(iv[i]));
             continue;
         }
         size_t len = t->lens[i];
         if (len < sizeof(buf)) {
             memcpy(buf, p + t->offs[i], len);
             buf[len] = '\0';
-            rb_ary_push(ary, rb_cstr_to_inum(buf, 10, TRUE));
+            rb_ary_push(c->ary, rb_cstr_to_inum(buf, 10, TRUE));
         } else {
             /* absurd lengths degrade to the approximate double */
-            rb_ary_push(ary, DBL2NUM((double)iv[i]));
+            rb_ary_push(c->ary, DBL2NUM((double)iv[i]));
         }
     }
-    free(iv);
-    return ary;
+    return c->ary;
+}
+
+VALUE yep_rb_tape_ints(yeptris_json_tape* t, const char* p) {
+    size_t n = t->count;
+    tape_col c;
+    c.t = t;
+    c.p = p;
+    c.ary = rb_ary_new_capa((long)jr_tape_count_kind(t, YEP_T_INT));
+    if (n == 0) {
+        return c.ary;
+    }
+    c.scratch = jr_tape_scratch(n);
+    return rb_ensure(tape_ints_body, (VALUE)&c, tape_col_ensure, (VALUE)&c);
+}
+
+static VALUE tape_floats_body(VALUE arg) {
+    tape_col* c = (tape_col*)arg;
+    yeptris_json_tape* t = c->t;
+    double* dv = (double*)c->scratch;
+    size_t n = t->count;
+    jr_tape_convert(t, NULL, dv);
+    for (size_t i = 0; i < n; i++) {
+        if (t->kinds[i] == YEP_T_FLOAT) {
+            rb_ary_push(c->ary, DBL2NUM(dv[i]));
+        }
+    }
+    return c->ary;
 }
 
 VALUE yep_rb_tape_floats(yeptris_json_tape* t) {
     size_t n = t->count;
-    VALUE ary = rb_ary_new_capa((long)jr_tape_count_kind(t, YEP_T_FLOAT));
+    tape_col c;
+    c.t = t;
+    c.p = NULL;
+    c.ary = rb_ary_new_capa((long)jr_tape_count_kind(t, YEP_T_FLOAT));
     if (n == 0) {
-        return ary;
+        return c.ary;
     }
-    double* dv = (double*)jr_tape_scratch(n);
-    jr_tape_convert(t, NULL, dv);
-    for (size_t i = 0; i < n; i++) {
-        if (t->kinds[i] == YEP_T_FLOAT) {
-            rb_ary_push(ary, DBL2NUM(dv[i]));
-        }
-    }
-    free(dv);
-    return ary;
+    c.scratch = jr_tape_scratch(n);
+    return rb_ensure(tape_floats_body, (VALUE)&c, tape_col_ensure, (VALUE)&c);
 }
 
-VALUE yep_rb_tape_strings(yeptris_json_tape* t, const char* p) {
-    size_t cnt = jr_tape_count_kind(t, YEP_T_STR);
-    VALUE ary = rb_ary_new_capa((long)cnt);
-    if (cnt == 0) {
-        return ary;
-    }
+static VALUE tape_strings_body(VALUE arg) {
+    tape_col* c = (tape_col*)arg;
+    yeptris_json_tape* t = c->t;
+    const char* p = c->p;
     rb_encoding* enc = rb_utf8_encoding();
     kcache kc;
     memset(kc.used, 0, sizeof(kc.used));
-    char* scratch = NULL; /* the escape scratch (malloc'd: it holds bytes, never a VALUE) */
     size_t scratch_cap = 0;
     for (size_t i = 0; i < t->count; i++) {
         if (t->kinds[i] != YEP_T_STR) {
@@ -1129,26 +1170,38 @@ VALUE yep_rb_tape_strings(yeptris_json_tape* t, const char* p) {
             if ((size_t)len + 1 > scratch_cap) {
                 size_t cap = scratch_cap ? scratch_cap : 64;
                 while (cap < (size_t)len + 1) cap *= 2;
-                char* ns = realloc(scratch, cap);
+                char* ns = realloc(c->scratch, cap);
                 if (ns == NULL) {
-                    free(scratch);
+                    /* rb_ensure releases the old block (c->scratch) */
                     rb_raise(rb_eNoMemError, "yeptris native tape column");
                 }
-                scratch = ns;
+                c->scratch = ns;
                 scratch_cap = cap;
             }
-            sl = (long)yep_finish_double_into(p, off, off + len, scratch, len);
-            sp = scratch;
+            sl = (long)yep_finish_double_into(p, off, off + len, (char*)c->scratch, len);
+            sp = (const char*)c->scratch;
         } else {
             sp = p + off;
             sl = (long)len;
         }
         if (yep_cache_mode == YEP_CACHE_ON && sl <= 24) {
-            rb_ary_push(ary, yep_cached(&kc, enc, sp, (size_t)sl, 0));
+            rb_ary_push(c->ary, yep_cached(&kc, enc, sp, (size_t)sl, 0));
         } else {
-            rb_ary_push(ary, rb_enc_str_new(sp, sl, enc));
+            rb_ary_push(c->ary, rb_enc_str_new(sp, sl, enc));
         }
     }
-    free(scratch);
-    return ary;
+    return c->ary;
+}
+
+VALUE yep_rb_tape_strings(yeptris_json_tape* t, const char* p) {
+    size_t cnt = jr_tape_count_kind(t, YEP_T_STR);
+    tape_col c;
+    c.t = t;
+    c.p = p;
+    c.ary = rb_ary_new_capa((long)cnt);
+    if (cnt == 0) {
+        return c.ary;
+    }
+    c.scratch = NULL; /* the escape scratch (malloc'd: it holds bytes, never a VALUE) */
+    return rb_ensure(tape_strings_body, (VALUE)&c, tape_col_ensure, (VALUE)&c);
 }

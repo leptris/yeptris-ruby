@@ -122,4 +122,40 @@ RSpec.describe "Yeptris::JSON::Tape#columns (yeptris-ruby#445)" do
     native_face = defined?(::Yeptris::Native) && ::Yeptris::Native.const_defined?(:TAPE_COLUMNS, false)
     expect(Yeptris::JSON::Tape::Columns::NATIVE).to eq(native_face ? true : false)
   end
+
+  # yeptris-ruby#525: the native tape_* helpers own malloc/realloc
+  # scratch (the ivals/dvals convert buffer and the escape-decode
+  # scratch) and hand its lifetime to rb_ensure so a raise out of an
+  # allocation cannot leak it. These two pins exercise the paths the
+  # helpers take around that scratch: the escape scratch's realloc
+  # growth across increasingly long escaped strings, and a GC-live
+  # read window (GC.stress allocates at every step — the staged
+  # strings and the result Array must stay rooted across the ensure
+  # frame).
+  it "grows the escape scratch across long escaped strings (native + FFI agree)" do
+    src = '["short","' + ('a\\n' * 120) + '","' + ('\\u0041' * 80) + '","' +
+          ('\\t' * 200) + '"]'
+    want = ["short", "a\n" * 120, "A" * 80, "\t" * 200]
+    tape = Yeptris::JSON::Tape.parse(src)
+    begin
+      expect(tape.columns.strs).to eq(want)
+    ensure
+      tape.free
+    end
+  end
+
+  it "keeps the typed columns intact when the GC runs during the native reads (GC.stress)" do
+    tape = Yeptris::JSON::Tape.parse(SCALARS)
+    cols = tape.columns
+    prev = GC.stress
+    begin
+      GC.stress = true
+      expect(cols.ints.first(3)).to eq([0, 0, 42])
+      expect(cols.floats).to eq([1.5, -0.25, 1000.0, 2.5e-8, 0.1, 9.999999999999999e22])
+      expect(cols.strs).to eq(["hello", "", "with A\n\t\"\\/ escape", "unicode: café ☕ 𝄞", "😀", "\u0000"])
+    ensure
+      GC.stress = prev
+      tape.free
+    end
+  end
 end
