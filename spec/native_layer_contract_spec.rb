@@ -406,4 +406,57 @@ RSpec.describe "the native-layer contract" do
       expect(workflow).not_to include("arm-linux-eabihf")
     end
   end
+
+  describe "the Windows Ruby 4.1 native bundle (yeptris-ruby#526)" do
+    # RubyInstaller-4.1.0-1 (2026-12-26) + setup-ruby v1.352.0 put the
+    # Windows 4.1 ucrt toolchain in reach, so the ucrt gems carry
+    # yeptris_native_4_1.so like every other minor — no cross-build
+    # dock image is involved (its Ubuntu 22.04 base would move the gnu
+    # floor; the running Ruby compiles its own bundle on Windows).
+    let(:release) { File.read(File.expand_path("../.github/workflows/release.yml", __dir__)) }
+    let(:gem_smoke) { File.read(File.expand_path("../.github/workflows/gem-smoke.yml", __dir__)) }
+    let(:gem_smoke_rb) { File.read(File.expand_path("../scripts/gem-smoke.rb", __dir__)) }
+    let(:readme) { File.read(File.expand_path("../README.adoc", __dir__), encoding: "UTF-8") }
+    let(:ci) { File.read(File.expand_path("../.github/workflows/ci.yml", __dir__)) }
+
+    it "builds the Windows 4.1 DLL from the ucrt per-minor steps" do
+      expect(release).to include("Per-minor native DLL 4.1 (Windows)")
+      expect(release).to include("Build native DLL 4.1")
+      # the step pair runs on both ucrt legs (windows-latest and
+      # windows-11-arm), never on the x64-mingw32 (ruby 3.0) leg
+      step = release[/- name: Per-minor native DLL 4\.1 \(Windows\)\n(.*?)\n      - name: Build native DLL 4\.1/m, 1]
+      expect(step).not_to be_nil
+      expect(step).to include("runner.os == 'Windows'")
+      expect(step).to include("(matrix.ruby-version || '3.3') != '4.1'")
+      expect(step).to include("(matrix.ruby-version || '3.3') != '3.0'")
+      expect(step).to include("ruby-version: '4.1'")
+      # a missed 4.1 toolchain must fail the leg, not silently rebuild
+      # the previous minor's bundle
+      expect(step).not_to include("continue-on-error")
+    end
+
+    it "adds the Windows 4.1 gem-smoke legs with the abort-unless-native gate" do
+      expect(gem_smoke).to include('platform: x64-mingw-ucrt,     ruby: "4.1"')
+      expect(gem_smoke).to include('platform: aarch64-mingw-ucrt, ruby: "4.1"')
+      expect(gem_smoke).to include("YEPTRIS_REQUIRE_NATIVE")
+      expect(gem_smoke_rb).to include('ENV["YEPTRIS_REQUIRE_NATIVE"] == "1"')
+      expect(gem_smoke_rb).to include("SMOKE FAIL native materializer not riding")
+    end
+
+    it "gates the packaged Windows gems on their per-platform minor sets" do
+      expect(release).to include('*x64-mingw-ucrt*)     expected="3.3 3.4 4.0 4.1"')
+      expect(release).to include('*aarch64-mingw-ucrt*) expected="3.4 4.0 4.1"')
+      expect(release).to include('*x64-mingw32*)        expected="3.0"')
+    end
+
+    it "runs the Windows 4.1 spec legs at the merge (main push)" do
+      expect(ci).to include('{"os":"windows-latest","ruby":"4.1"}')
+      expect(ci).to include('{"os":"windows-11-arm","ruby":"4.1"}')
+    end
+
+    it "documents the Windows 4.1 bundle (no stale FFI-only note)" do
+      expect(readme).to include("x64-mingw-ucrt 3.3–4.1")
+      expect(readme).not_to include("Windows has no 4.1 bundle")
+    end
+  end
 end
