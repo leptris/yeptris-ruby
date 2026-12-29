@@ -328,7 +328,25 @@ module Yeptris
                     %i[pointer pointer size_t int], :int
     attach_function :yeptris_recorder_records, %i[pointer pointer], :pointer
     attach_function :yeptris_recorder_arena, %i[pointer pointer], :pointer
+    # the last feed's verdict with its 1-based error position
+    # (events.h; yeptris-ruby#523) — the Puller#status mirror for the
+    # chunk-feed face
+    attach_function :yeptris_recorder_status, %i[pointer pointer pointer], :int
     attach_function :yeptris_recorder_free, [:pointer], :void
+
+    # push parse (events.h): whole-buffer push, one callback per event,
+    # strings valid only during the callback (Events.push copies at
+    # hand-out). A nonzero callback return aborts the walk.
+    callback :yeptris_event_fn, %i[pointer pointer], :int
+    attach_function :yeptris_push_parse,
+                    %i[pointer size_t yeptris_event_fn pointer], :int
+
+    # the chunk-feed face's availability (yeptris-ruby#523; the
+    # @missing convention: evaluated after the attaches above). At USE
+    # a stale engine still raises the attach stub's message.
+    FEED = !(@missing ||= []).include?(:yeptris_recorder_feed) &&
+           !(@missing ||= []).include?(:yeptris_recorder_status)
+    PUSH = !(@missing ||= []).include?(:yeptris_push_parse)
 
     # value stream (TODO.impl/15 phase F): one drain of pre-converted
     # typed values — the materialization fast path
