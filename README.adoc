@@ -257,6 +257,24 @@ dir, the system dirs, the cwd, PATH) — a gem's `lib/` is never searched
 `yeptris.dll`). The packaging script and the artifact smoke both gate
 on that equality.
 
+=== Incremental chunk feed and push events (yeptris-ruby#523)
+
+`Yeptris::Events::Recorder` feeds arbitrary byte chunks as they arrive
+and drains the events of every document a chunk completes (the engine's
+resumable recorder, `yeptris_recorder_feed`), with `#finish` closing
+the trailing document; a parse failure raises
+`Yeptris::Events::FeedError` (a `Yeptris::ParseError`) carrying the
+engine's 1-based `line`/`col`, the status, and the events recorded
+before the failure. Every split of the same bytes yields the identical
+concatenated event sequence. `Yeptris::Events.push(input) { |event| ... }`
+is the push-style face over `yeptris_push_parse` (return `:stop` from
+the block to end the walk early).
+
+  rec = Yeptris::Events::Recorder.new
+  io.each_chunk { |chunk| rec.feed(chunk).each { |ev| ... } }
+  rec.finish.each { |ev| ... }
+  rec.close
+
 == Shipped beyond the original plan
 
 * **Ractor support** — the public surface works inside non-main
