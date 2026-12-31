@@ -32,4 +32,16 @@ RSpec.describe "standalone face requires (#300)" do
     prog = 'require "yeptris/psych"; raise unless Yeptris::YAML.load("a: 1") == {"a" => 1}'
     expect(standalone(prog)).to be(true)
   end
+
+  it "yeptris/toml loads and parses without the parent preloaded" do
+    skip "no TOML in this lib" unless Yeptris::TOML.available?
+    prog = 'require "yeptris/toml"; raise unless Yeptris::TOML.load("a = 1\n") == {"a" => 1}'
+    expect(standalone(prog)).to be(true)
+  end
+
+  it "yeptris/jmespath loads and queries without the parent preloaded" do
+    skip "no JMESPath in this lib" unless Yeptris::JMESPath.available?
+    prog = 'require "yeptris/jmespath"; raise unless Yeptris::JMESPath.search("a", "{\"a\":1}") == 1'
+    expect(standalone(prog)).to be(true)
+  end
 end
