@@ -183,6 +183,59 @@ else
   puts "co-load lane: skipped (no leptris gem)"
 end
 
+# The hermetic preemption lane (serialbench 2026-12-31, the second
+# layer of the co-load class): the leptris lane above skips wherever
+# the leptris gem is not installed — the release smoke installs
+# yeptris alone, which is how the exported `Init_native` body shipped
+# broken through 0.6.121-0.126. Every tris bundle exports an
+# `Init_native`; under RTLD_GLOBAL on glibc the first-loaded one
+# satisfied the bundle's PLT call to its own exported body (leptris
+# boots before yeptris in serialbench), so the require succeeded
+# silently and Yeptris::Native stayed undefined. A synthetic ELF
+# library exporting `Init_native`, dlopen'ed RTLD_GLOBAL in a fresh
+# child before `require "yeptris"`, reproduces leptris's role with no
+# leptris gem installed. The bundle's init body is file-local/static
+# now: there is no PLT hop to preempt.
+if RUBY_PLATFORM =~ /linux/
+  cc = RbConfig::CONFIG["CC"].to_s.split
+  if cc.empty? || !system(*cc, "--version", out: File::NULL, err: File::NULL)
+    puts "preemption lane: skipped (no C compiler)"
+  else
+    require "tmpdir"
+    ffi_feature = $LOADED_FEATURES.find { |f| f.end_with?("/lib/ffi.rb") }
+    Dir.mktmpdir("yeptris-smoke") do |dir|
+      c_file = File.join(dir, "fake_init.c")
+      so_file = File.join(dir, "libfake_init.so")
+      File.write(c_file, "void Init_native(void) {}\n")
+      unless system(*cc, "-shared", "-fPIC", "-o", so_file, c_file)
+        puts "preemption lane: skipped (synthetic library did not compile)"
+        next
+      end
+      pre = 'require "fiddle"; ' \
+            'Fiddle::Handle.new(ARGV[0], Fiddle::RTLD_GLOBAL | Fiddle::RTLD_LAZY); ' \
+            'require "yeptris"; exit(defined?(::Yeptris::Native) ? 0 : 1)'
+      argv = [RbConfig.ruby]
+      argv += ["-I", File.expand_path("../lib", __dir__)] if ENV["YEPTRIS_SMOKE_REPO_LIB"]
+      argv += ["-I", File.dirname(ffi_feature)] if ffi_feature
+      argv += ["-e", pre, so_file]
+      out = IO.popen(co_load_child_env, argv, err: [:child, :out], &:read)
+      native = $?.success?
+      puts "preemption lane: preloaded RTLD_GLOBAL Init_native -> Native=#{native ? 'defined' : 'nil'}"
+      next if native
+
+      msg = "SMOKE FAIL preemption lane: a preloaded RTLD_GLOBAL Init_native " \
+            "preempted the yeptris bundle's init (#{out.to_s.strip})"
+      if ENV["YEPTRIS_SMOKE_REPO_LIB"]
+        warn "#{msg}; repo-lib face continues"
+      else
+        raise msg
+      end
+    end
+  end
+else
+  puts "preemption lane: skipped (the RTLD_GLOBAL Init_native preemption is the Linux ELF class)"
+end
+
 json = Yeptris::JSON
 assert_eq(json.load('{"a": 1e3}'), { "a" => 1000.0 }, "json float shape (spec 10.3.2)")
 assert_eq(json.load('{"n": -9223372036854775808}')['n'], -9223372036854775808, "json int64 floor")

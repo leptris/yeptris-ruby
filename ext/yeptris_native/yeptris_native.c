@@ -638,9 +638,27 @@ static void native_self_check(void) {
  * .def/exports listing just Init_yeptris_native from the target
  * name, so the per-minor entries are exported here
  * (RUBY_FUNC_EXPORTED) and all route through the one
- * Init_native body — the moxml double-load lesson: two gems'
+ * yeptris_native_init body — the moxml double-load lesson: two gems'
  * copies in one process re-running setup must stay idempotent,
- * which the AVAILABLE guard below already guarantees. */
+ * which the AVAILABLE guard below already guarantees.
+ *
+ * The body is STATIC and must stay that way (serialbench 2026-12-31,
+ * the 0.6.121-0.126 Linux FFI-ladder class): the gem-namespaced stub
+ * fixed the require-time symbol lookup, but the body used to be an
+ * exported `Init_native` called THROUGH THE PLT. Every tris bundle
+ * exports an `Init_native` (leptris's lib/leptris/xml/
+ * leptris_native_<minor>.so), and under RTLD_GLOBAL the dynamic
+ * linker binds the first-loaded definition into the global scope —
+ * so with leptris required first (serialbench boots leptris before
+ * yeptris), yeptris's Init_yeptris_native_<minor> branched to
+ * LEPTRIS's Init_native (idempotent no-op): the require succeeded,
+ * Yeptris::Native stayed undefined, and every JSON/CBOR object-graph
+ * call fell to the FFI ladder on glibc (the 12 bundle-bearing Linux
+ * envs of the 2026-12-31 fold, ruby 3.3-4.1, 0.10-0.57x; the 3 Linux
+ * 3.2 envs have no bundle by design; macOS's two-level namespace and
+ * Windows's per-DLL imports bind their own copy, so those lanes were
+ * unaffected). A static body is called directly (no PLT), is not
+ * preemptible, and exports no `Init_native` for a later gem to hit. */
 RUBY_FUNC_EXPORTED void Init_yeptris_native_3_0(void);
 RUBY_FUNC_EXPORTED void Init_yeptris_native_3_1(void);
 RUBY_FUNC_EXPORTED void Init_yeptris_native_3_2(void);
@@ -648,7 +666,7 @@ RUBY_FUNC_EXPORTED void Init_yeptris_native_3_3(void);
 RUBY_FUNC_EXPORTED void Init_yeptris_native_3_4(void);
 RUBY_FUNC_EXPORTED void Init_yeptris_native_4_0(void);
 RUBY_FUNC_EXPORTED void Init_yeptris_native_4_1(void);
-RUBY_FUNC_EXPORTED void Init_native(void) {
+static void yeptris_native_init(void) {
     /* Declare the extension Ractor-aware (Ruby 3.0+, yeptris-ruby
      * Ractor campaign): without this every Native method raises
      * Ractor::UnsafeError when called from a non-main Ractor — the
@@ -746,8 +764,8 @@ RUBY_FUNC_EXPORTED void Init_native(void) {
  * dlopen let the first-loaded gem's init win on glibc — serialbench
  * 2026-12-27). mkmf generates its own exports listing just
  * Init_yeptris_native from the target name, so the per-minor entries
- * are exported here and all route through the one Init_native body —
- * whose AVAILABLE guard keeps a second init (two gems' copies in one
+ * are exported here and all route through the one yeptris_native_init
+ * body — whose AVAILABLE guard keeps a second init (two gems' copies in one
  * process, the #336 class) idempotent. The set covers SUPPORTED_MINORS
  * (3.2/3.3/3.4/4.0/4.1) plus the legacy windows mingw 3.0 leg; a minor
  * outside the set raises the friendly fallback warning instead.
@@ -755,11 +773,13 @@ RUBY_FUNC_EXPORTED void Init_native(void) {
  * generates a .def listing Init_yeptris_native_3_0 from the target
  * name, and ld refuses to export a symbol the object does not define
  * ("cannot export Init_yeptris_native_3_0: symbol not defined", the
- * same class as run 45397564333). */
-RUBY_FUNC_EXPORTED void Init_yeptris_native_3_0(void) { Init_native(); }
-RUBY_FUNC_EXPORTED void Init_yeptris_native_3_1(void) { Init_native(); }
-RUBY_FUNC_EXPORTED void Init_yeptris_native_3_2(void) { Init_native(); }
-RUBY_FUNC_EXPORTED void Init_yeptris_native_3_3(void) { Init_native(); }
-RUBY_FUNC_EXPORTED void Init_yeptris_native_3_4(void) { Init_native(); }
-RUBY_FUNC_EXPORTED void Init_yeptris_native_4_0(void) { Init_native(); }
-RUBY_FUNC_EXPORTED void Init_yeptris_native_4_1(void) { Init_native(); }
+ * same class as run 45397564333). Each stub calls the file-local body
+ * directly: no PLT hop, nothing for another gem's exported Init_native
+ * to preempt (the Linux co-load class, serialbench 2026-12-31). */
+RUBY_FUNC_EXPORTED void Init_yeptris_native_3_0(void) { yeptris_native_init(); }
+RUBY_FUNC_EXPORTED void Init_yeptris_native_3_1(void) { yeptris_native_init(); }
+RUBY_FUNC_EXPORTED void Init_yeptris_native_3_2(void) { yeptris_native_init(); }
+RUBY_FUNC_EXPORTED void Init_yeptris_native_3_3(void) { yeptris_native_init(); }
+RUBY_FUNC_EXPORTED void Init_yeptris_native_3_4(void) { yeptris_native_init(); }
+RUBY_FUNC_EXPORTED void Init_yeptris_native_4_0(void) { yeptris_native_init(); }
+RUBY_FUNC_EXPORTED void Init_yeptris_native_4_1(void) { yeptris_native_init(); }
