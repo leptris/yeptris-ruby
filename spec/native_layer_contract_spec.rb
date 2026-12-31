@@ -409,8 +409,8 @@ RSpec.describe "the native-layer contract" do
       # RubyGems 3.2 (Ruby 3.0) strips the gnu suffix at parse time
       # (its linux regex is /linux-?((?!gnu)\w+)?/) and so treats the
       # gnu platform as versionless — the libc-aware matching is
-      # RubyGems 3.3+ (Ruby 3.1 and newer), which every native bundle
-      # target (SUPPORTED_MINORS 3.3+) ships.
+      # RubyGems 3.3+ (Ruby 3.1 and newer); every native bundle target
+      # (SUPPORTED_MINORS 3.2+) ships on RubyGems 3.3+.
       skip "RubyGems #{Gem::VERSION} strips the gnu libc platform version" unless gnu.version == "gnu"
       expect(gnu =~ Gem::Platform.new("x86_64-linux")).to be_truthy
       expect(gnu =~ Gem::Platform.new("x86_64-linux-musl")).to be_falsy
@@ -446,12 +446,12 @@ RSpec.describe "the native-layer contract" do
 
     it "loads standalone with no gem dependencies" do
       require "open3"
-      out, st = Open3.capture2e(
+      out, err, st = Open3.capture3(
         RbConfig.ruby, "-I", File.join(root, "lib"),
         "-ryeptris/supported", "-e",
         'print Yeptris::Supported.platforms.length, " ", Yeptris::Supported.glibc_floor_for("x86_64-linux-gnu")'
       )
-      expect(st).to be_success, out
+      expect(st).to be_success, err
       expect(out).to eq("#{supported.platforms.length} 17")
     end
 
@@ -488,10 +488,10 @@ RSpec.describe "the native-layer contract" do
       expect(supported.minors_for("s390x-linux-gnu")).to eq(%w[3.2])
       expect(supported.minors_for("riscv64-linux-gnu")).to eq(%w[3.3])
       expect(supported.minors_for("x64-mingw32")).to eq(%w[3.0])
-      expect(supported.minors_for("x64-mingw-ucrt")).to eq(%w[3.3 3.4 4.0 4.1])
+      expect(supported.minors_for("x64-mingw-ucrt")).to eq(%w[3.2 3.3 3.4 4.0 4.1])
       expect(supported.minors_for("aarch64-mingw-ucrt")).to eq(%w[3.4 4.0 4.1])
-      expect(supported.minors_for("x86_64-linux-gnu")).to eq(%w[3.3 3.4 4.0 4.1])
-      expect(supported.minors_for("arm-linux-gnu")).to eq(%w[3.3 3.4 4.0 4.1])
+      expect(supported.minors_for("x86_64-linux-gnu")).to eq(%w[3.2 3.3 3.4 4.0 4.1])
+      expect(supported.minors_for("arm-linux-gnu")).to eq(%w[3.2 3.3 3.4 4.0 4.1])
       expect(supported.platforms).not_to include("s390x-linux-musl")
     end
 
@@ -499,6 +499,27 @@ RSpec.describe "the native-layer contract" do
       expect(supported.minors_for("x64-mingw-ucrt")).to include("4.1")
       expect(supported.minors_for("aarch64-mingw-ucrt")).to include("4.1")
       expect(supported.minors_for("x64-mingw32")).not_to include("4.1")
+    end
+
+    it "ships the 3.2 native bundle on every platform the 3.2 boards run" do
+      # leptris/yeptris#2013: the Ruby 3.2 environments rode the FFI ladder
+      # because the gem shipped native bundles only for 3.3-4.1.
+      expect(supported.minors_for("x86_64-linux-gnu")).to include("3.2")
+      expect(supported.minors_for("x86_64-linux-musl")).to include("3.2")
+      expect(supported.minors_for("aarch64-linux-gnu")).to include("3.2")
+      expect(supported.minors_for("aarch64-linux-musl")).to include("3.2")
+      expect(supported.minors_for("arm-linux-gnu")).to include("3.2")
+      expect(supported.minors_for("arm-linux-musl")).to include("3.2")
+      expect(supported.minors_for("powerpc64le-linux-gnu")).to include("3.2")
+      expect(supported.minors_for("arm64-darwin")).to include("3.2")
+      expect(supported.minors_for("x86_64-darwin")).to include("3.2")
+      expect(supported.minors_for("x64-mingw-ucrt")).to include("3.2")
+      expect(supported.minors_for("s390x-linux-gnu")).to eq(%w[3.2])
+      expect(supported.minors_for("riscv64-linux-gnu")).not_to include("3.2")
+      expect(supported.minors_for("x64-mingw32")).not_to include("3.2")
+      expect(supported.minors_for("aarch64-mingw-ucrt")).not_to include("3.2")
+      expect(File.read(File.join(root, "SUPPORTED_MINORS")).split)
+        .to include("3.2")
     end
 
     it "declares a glibc floor for exactly the gnu platforms (the arm bullseye fix)" do
@@ -578,7 +599,7 @@ RSpec.describe "the native-layer contract" do
     end
 
     it "documents the Windows 4.1 bundle (no stale FFI-only note)" do
-      expect(readme).to include("x64-mingw-ucrt 3.3–4.1")
+      expect(readme).to include("x64-mingw-ucrt 3.2–4.1")
       expect(readme).not_to include("Windows has no 4.1 bundle")
     end
   end

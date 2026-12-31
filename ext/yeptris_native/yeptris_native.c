@@ -749,13 +749,13 @@ RUBY_FUNC_EXPORTED void Init_native(void) {
  * are exported here and all route through the one Init_native body —
  * whose AVAILABLE guard keeps a second init (two gems' copies in one
  * process, the #336 class) idempotent. The set covers SUPPORTED_MINORS
- * (3.3/3.4/4.0/4.1) plus the s390x 3.2 floor; a minor outside the
- * set raises the friendly fallback warning instead. 3.0/3.1 ride
- * along for the windows mingw 3.0 leg — its mkmf generates a .def
- * listing Init_yeptris_native_3_0 from the target name, and ld
- * refuses to export a symbol the object does not define ("cannot
- * export Init_yeptris_native_3_0: symbol not defined", the same
- * class as run 45397564333). */
+ * (3.2/3.3/3.4/4.0/4.1) plus the legacy windows mingw 3.0 leg; a minor
+ * outside the set raises the friendly fallback warning instead.
+ * 3.0/3.1 ride along for the windows mingw 3.0 leg — its mkmf
+ * generates a .def listing Init_yeptris_native_3_0 from the target
+ * name, and ld refuses to export a symbol the object does not define
+ * ("cannot export Init_yeptris_native_3_0: symbol not defined", the
+ * same class as run 45397564333). */
 RUBY_FUNC_EXPORTED void Init_yeptris_native_3_0(void) { Init_native(); }
 RUBY_FUNC_EXPORTED void Init_yeptris_native_3_1(void) { Init_native(); }
 RUBY_FUNC_EXPORTED void Init_yeptris_native_3_2(void) { Init_native(); }
