@@ -236,11 +236,18 @@ static void jb_string(jb* b, VALUE s) {
     }
     const char* p = RSTRING_PTR(s);
     long n = RSTRING_LEN(s);
+    /* p is read across jb_reserve's allocations (the walk grows the
+     * result String on demand), and s may be a temporary the caller no
+     * longer holds (jb_key's rb_obj_as_string / rb_sym2str): without
+     * the guard the compiler is free to drop s after p is taken, and a
+     * GC during the reserve could then reclaim or (under compaction)
+     * move the object whose bytes p points at. */
     /* n + 2 covers an escape-free string whole; an escape writes more
      * bytes than it consumes (\u00xx: six for one), so every write after
      * the first escape is checked — an unchecked run then overran the
      * buffer (leptris/yeptris#1844) */
     if (!jb_reserve(b, (size_t)n + 2)) {
+        RB_GC_GUARD(s);
         return;
     }
     b->ptr[b->len++] = '"';
@@ -289,7 +296,10 @@ static void jb_string(jb* b, VALUE s) {
             JB_PUT_CHECK(b, "\\t", 2);
             break;
         default: /* \u00xx, lowercase hex (the writer's shape) */
-            if (!jb_reserve(b, 6)) return;
+            if (!jb_reserve(b, 6)) {
+                RB_GC_GUARD(s);
+                return;
+            }
             b->ptr[b->len] = '\\';
             b->ptr[b->len + 1] = 'u';
             b->ptr[b->len + 2] = '0';
@@ -303,9 +313,13 @@ static void jb_string(jb* b, VALUE s) {
         start = i;
     }
     /* the last run, with room for the closing quote */
-    if (!jb_reserve(b, (size_t)(n - start) + 1)) return;
+    if (!jb_reserve(b, (size_t)(n - start) + 1)) {
+        RB_GC_GUARD(s);
+        return;
+    }
     JB_PUT(b, p + start, n - start);
     b->ptr[b->len++] = '"';
+    RB_GC_GUARD(s);
 }
 
 static void jb_int(jb* b, VALUE v) {
@@ -366,6 +380,23 @@ static void jb_float(jb* b, VALUE v) {
 static VALUE yep_jb_date_class = Qnil;
 static VALUE yep_jb_time_class = Qnil;
 static ID yep_jb_iso8601;
+static int yep_jb_globals_registered = 0;
+
+/* Called from Init (main Ractor, before any dump or Ractor runs): the
+ * cached Date/Time classes are reachable from constants, so a
+ * compacting GC (GC.compact / GC.auto_compact) moves them and rewrites
+ * the constants — an unregistered C copy would go stale and answer
+ * with whatever object now occupies the old slot (yeptris-ruby#544: a
+ * String reached TypedData_Make_Struct's klass argument after
+ * GC.compact). Registering the addresses marks and pins the objects
+ * (rb_gc_mark_maybe), keeping the copies valid. */
+void yep_rb_init_dump(void) {
+    if (!yep_jb_globals_registered) {
+        rb_gc_register_address(&yep_jb_date_class);
+        rb_gc_register_address(&yep_jb_time_class);
+        yep_jb_globals_registered = 1;
+    }
+}
 
 static void jb_key(jb* b, VALUE k) {
     if (RB_TYPE_P(k, T_STRING)) {

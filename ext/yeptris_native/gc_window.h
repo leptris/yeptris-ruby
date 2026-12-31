@@ -20,8 +20,15 @@ extern int yep_rb_gc_compacting(void);
 
 /* Enter/leave the shared window. Returns 1 when this call opened the
  * window (paused the GC); every enter takes exactly one leave — on the
- * raise path too (rb_ensure). */
+ * raise path too (rb_ensure). The state lock is never held across
+ * rb_gc_disable() (which runs gc_rest(): dfrees, the VM lock and a
+ * Ractor barrier). */
 extern int yep_rb_gc_pause_enter(void);
 extern void yep_rb_gc_pause_leave(void);
+
+/* 1 once the window's opener has the GC disabled (every joiner rides
+ * that state); 0 when no window is open or its opener is still inside
+ * rb_gc_disable(). A joiner that sees 0 runs the GC-live lane. */
+extern int yep_rb_gc_window_open(void);
 
 #endif /* YEP_NATIVE_GC_WINDOW_H */

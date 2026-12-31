@@ -25,6 +25,7 @@ static rb_encoding* utf8_enc;
 
 extern int yep_rb_gc_pause_enter(void);
 extern void yep_rb_gc_pause_leave(void);
+extern int yep_rb_gc_window_open(void);
 
 typedef struct {
     VALUE stack[YEP_RB_MAX_DEPTH];
@@ -240,6 +241,7 @@ void yep_rb_init_json(void); /* the GC window's one-time state (main thread) */
 VALUE yep_rb_cbor_load(const char* p, size_t len, int strict);
 /* fused Ruby→JSON (json_dump.c, yeptris-ruby#445) — the dump mirror */
 VALUE yep_rb_dump_json(VALUE obj);
+void yep_rb_init_dump(void); /* the registered Date/Time class caches (main thread) */
 /* fused Ruby→CBOR (cbor_dump.c, yeptris-ruby#514) — Qundef when the tree
  * holds a shape the walk declines (the Ruby side keeps its ladder) */
 VALUE yep_rb_dump_cbor(VALUE obj, int canonical);
@@ -340,12 +342,15 @@ typedef struct {
     VALUE input;
     int sch;
     YeptrisStatus st;
+    char* own; /* private input copy when the window did not pause the GC */
+    size_t own_len;
 } rb_load_call;
 
 static VALUE native_load_body(VALUE arg) {
     rb_load_call* lc = (rb_load_call*)arg;
-    lc->st = yeptris_visit(RSTRING_PTR(lc->input), (size_t)RSTRING_LEN(lc->input),
-                           (YeptrisSchema)lc->sch, &k_vt, lc->c);
+    const char* p = lc->own != NULL ? lc->own : RSTRING_PTR(lc->input);
+    size_t len = lc->own != NULL ? lc->own_len : (size_t)RSTRING_LEN(lc->input);
+    lc->st = yeptris_visit(p, len, (YeptrisSchema)lc->sch, &k_vt, lc->c);
     return Qnil;
 }
 
@@ -355,7 +360,11 @@ static VALUE native_load_body(VALUE arg) {
  * GC disabled process-wide (json_ruby.c and cbor_ruby.c carry the same
  * ensure for the same reason). */
 static VALUE native_load_ensure(VALUE arg) {
-    (void)arg;
+    rb_load_call* lc = (rb_load_call*)arg;
+    if (lc->own != NULL) {
+        free(lc->own);
+        lc->own = NULL;
+    }
     yep_rb_gc_pause_leave();
     return Qnil;
 }
@@ -380,7 +389,23 @@ static VALUE native_load(VALUE self, VALUE input, VALUE schema) {
     lc.input = input;
     lc.sch = sch;
     lc.st = YEPTRIS_OK;
+    lc.own = NULL;
+    lc.own_len = 0;
     (void)yep_rb_gc_pause_enter();
+    /* The visit reads the input across callback allocations: when the
+     * window's opener has not finished disabling the GC (a joiner in a
+     * parallel Ractor), read a private copy instead of the source
+     * string's bytes (gc_window.h: yep_rb_gc_window_open). */
+    if (!yep_rb_gc_window_open()) {
+        size_t len = (size_t)RSTRING_LEN(input);
+        lc.own = malloc(len ? len : 1);
+        if (lc.own == NULL) {
+            yep_rb_gc_pause_leave();
+            rb_raise(rb_eNoMemError, "yeptris native yaml");
+        }
+        memcpy(lc.own, RSTRING_PTR(input), len);
+        lc.own_len = len;
+    }
     rb_ensure(native_load_body, (VALUE)&lc, native_load_ensure, (VALUE)&lc);
     return ctx_result(&c, lc.st);
 }
@@ -667,6 +692,7 @@ RUBY_FUNC_EXPORTED void Init_native(void) {
 #endif
     utf8_enc = rb_utf8_encoding();
     yep_rb_init_json();
+    yep_rb_init_dump();
     native_self_check();
     VALUE mYep = rb_define_module("Yeptris");
     VALUE mNat = rb_define_module_under(mYep, "Native");

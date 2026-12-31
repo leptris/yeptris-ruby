@@ -317,13 +317,20 @@ VALUE yep_rb_cbor_load(const char* p, size_t len, int strict) {
      * face's law): a paused window reads the caller's bytes directly —
      * nothing can move them while the collector cannot run — and the
      * window restores the prior state exactly (#259's polarity: a
-     * pre-disabled GC stays disabled). A GC-live window (`:none`, the
-     * arm64 default) reads the bytes directly only while compaction is
-     * off (it is, by default); otherwise a private copy backs the
-     * cursor (the #160 bus-error class, json_ruby.c's rule). The
-     * rb_ensure carries the release (and the window's leave) across a
-     * raise out of any allocation inside the decode. */
-    int paused = yep_rb_gc_mode() != YEP_GC_NONE;
+     * pre-disabled GC stays disabled). A GC-live lane (`none`, the
+     * arm64 default, or a joiner that arrived before the window's
+     * opener finished disabling the GC: yep_rb_gc_window_open() == 0)
+     * reads the bytes directly only while compaction is off (it is, by
+     * default); otherwise a private copy backs the cursor (the #160
+     * bus-error class, json_ruby.c's rule). The rb_ensure carries the
+     * release (and the window's leave) across a raise out of any
+     * allocation inside the decode. */
+    int in_window = yep_rb_gc_mode() != YEP_GC_NONE;
+    if (in_window) {
+        (void)yep_rb_gc_pause_enter();
+        c.gc_paused = 1;
+    }
+    int paused = in_window && yep_rb_gc_window_open();
     if (paused) {
         c.in = p;
     } else if (len <= sizeof(c.sbuf)) {
@@ -334,14 +341,14 @@ VALUE yep_rb_cbor_load(const char* p, size_t len, int strict) {
     } else {
         c.own = malloc(len ? len : 1);
         if (c.own == NULL) {
+            if (c.gc_paused) { /* leave the window before raising */
+                c.gc_paused = 0;
+                yep_rb_gc_pause_leave();
+            }
             rb_raise(rb_eNoMemError, "yeptris native cbor");
         }
         memcpy(c.own, p, len);
         c.in = c.own;
-    }
-    if (paused) {
-        (void)yep_rb_gc_pause_enter();
-        c.gc_paused = 1;
     }
     rb_ensure(cr_body, (VALUE)&c, cr_ensure, (VALUE)&c);
     if (c.failed) {
