@@ -28,8 +28,10 @@
 #endif
 #if defined(__GNUC__) || defined(__clang__)
 #define JR_UNLIKELY(x) (__builtin_expect(!!(x), 0))
+#define JR_LIKELY(x) (__builtin_expect(!!(x), 1))
 #else
 #define JR_UNLIKELY(x) (x)
+#define JR_LIKELY(x) (x)
 #endif
 
 static JR_INLINE unsigned jr_ctz64(uint64_t x) {
@@ -70,5 +72,18 @@ static JR_INLINE unsigned jr_ctz64(uint64_t x) {
 #define YEP_BELOW20(w) ((((w) - 0x2020202020202020ull) & ~(w)) & 0x8080808080808080ull)
 #define YEP_STR_MASK(w) \
     (YEP_HASZERO((w) ^ 0x2222222222222222ull) | YEP_HASZERO((w) ^ 0x5C5C5C5C5C5C5C5Cull) | YEP_BELOW20(w))
+
+/* The 4-byte siblings: the tail lanes of a short string are one 4-byte
+ * load per end instead of a byte walk (json_dump.c's clean check,
+ * json_ruby.c's string scan). */
+#define YEP_HASZERO32(w) ((((w) - 0x01010101u) & ~(w)) & 0x80808080u)
+#define YEP_BELOW20_32(w) ((((w) - 0x20202020u) & ~(w)) & 0x80808080u)
+#define YEP_STR_MASK32(w) \
+    (YEP_HASZERO32((w) ^ 0x22222222u) | YEP_HASZERO32((w) ^ 0x5C5C5C5Cu) | YEP_BELOW20_32(w))
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+#define YEP_LANE32(m) (3u - ((unsigned)jr_ctz64(m) >> 3))
+#else
+#define YEP_LANE32(m) ((unsigned)jr_ctz64(m) >> 3)
+#endif
 
 #endif /* YEP_JSON_SWAR_H */

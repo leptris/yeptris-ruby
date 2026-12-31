@@ -57,6 +57,11 @@ static JR_INLINE uint64_t yep_load8(const char* sp, size_t sl) {
         memcpy(&hi, sp + sl - 4, 4);
         return (uint64_t)lo | ((uint64_t)hi << 32);
     }
+    if (sl == 4) {
+        uint32_t v;
+        memcpy(&v, sp, 4);
+        return (uint64_t)v;
+    }
     uint64_t k = 0;
     for (size_t t = 0; t < sl; t++) {
         k |= (uint64_t)(unsigned char)sp[t] << (8 * t);
