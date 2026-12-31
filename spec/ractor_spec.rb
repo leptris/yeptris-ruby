@@ -346,6 +346,25 @@ module Ractor466Faces
   end
 end
 
+# The face work the #538 Ractor children call (the #460 pattern): the
+# TOML DOM walk and the JMESPath result-tree walk (the frozen
+# JmesValue offsets, never Struct#[]). Each capture builds, uses and
+# frees its own handles inside the caller's Ractor (a child-Ractor
+# handle is caller-owned — the #460 finalizer law), and the Ruby-object
+# search route runs JSON.dump inside the Ractor too.
+module Ractor538Faces
+  module_function
+
+  TOML_SRC = "title = \"toml\"\nwhen = 1979-05-27T07:32:00Z\nnums = [1, 2.5]\n[tbl]\nk = \"v\"\n"
+  JMES_SRC = '{"list":[{"a":1,"b":"x"},{"a":4,"b":"y"}],"n":-3}'
+
+  def toml_jmes_capture(toml_src, jmes_src)
+    [Yeptris::TOML.load(toml_src),
+     Yeptris::JMESPath.search("list[?a > `2`].b", jmes_src),
+     Yeptris::JMESPath.search("n", { "n" => 7 })]
+  end
+end
+
 # The native materializer + DOM/stream face work (yeptris-ruby Ractor
 # campaign). The native bundle now declares itself Ractor-safe
 # (rb_ext_ractor_safe in its Init): before that, calling ANY Native
@@ -752,6 +771,38 @@ RSpec.describe "Ractor" do
       Ractor.new do
         last = nil
         25.times { last = Ractor466Faces.handle_capture }
+        last
+      end
+    end
+    results = rs.map { |r| take_bounded(r) }.compact
+    expect(results).to all(eq(expected))
+  end
+
+  # yeptris-ruby#538 — the TOML and JMESPath faces inside 4 parallel
+  # Ractors x 25 rounds = x100: the TOML DOM walk and the JMESPath
+  # result-tree walk (the frozen JMES_VALUE_OFFSET reads, never
+  # Struct#[]), every handle freed in-Ractor, every answer equal to
+  # the main-Ractor one. The main-Ractor capture also resolves every
+  # autoload before the spawn (Ractor pre-warm law).
+  it "runs the TOML and JMESPath faces inside parallel Ractors (#538, x100)" do
+    unless Yeptris::TOML.available? && Yeptris::JMESPath.available?
+      skip "no TOML/JMESPath in this lib"
+    end
+
+    toml_src = Ractor538Faces::TOML_SRC
+    jmes_src = Ractor538Faces::JMES_SRC
+    expected = Ractor538Faces.toml_jmes_capture(toml_src, jmes_src)
+    expect(expected[0]).to eq(
+      "title" => "toml", "when" => "1979-05-27T07:32:00Z",
+      "nums" => [1, 2.5], "tbl" => { "k" => "v" }
+    )
+    expect(expected[1]).to eq(["y"])
+    expect(expected[2]).to eq(7)
+
+    rs = 4.times.map do
+      Ractor.new(toml_src, jmes_src) do |t, j|
+        last = nil
+        25.times { last = Ractor538Faces.toml_jmes_capture(t, j) }
         last
       end
     end

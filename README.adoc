@@ -10,9 +10,10 @@ YAML/JSON parser/builder ever* — conformance, performance,
 safety/hardening, API surfaces, transport correctness, and trust,
 held simultaneously, in C, Ruby, Rust, and JS. This binding is the
 most complete surface: the Psych drop-in namespace, JSON.parse
-parity with the strict duplicate-key contract, CBOR, and ValueML,
-tracking every libyeptris release in lockstep. The achievement
-program lives in the engine's PLAN.md ("The best-ever program").
+parity with the strict duplicate-key contract, CBOR, TOML, JMESPath
+and ValueML, tracking every libyeptris release in lockstep. The
+achievement program lives in the engine's PLAN.md ("The best-ever
+program").
 
 == Install (development)
 
@@ -297,6 +298,60 @@ falls back to materialization with identical instances (the referee is
   end
 
   orders = Yeptris::Document.load(yaml, as: Order)
+
+=== TOML (yeptris-ruby#538)
+
+`Yeptris::TOML.load(source)` parses TOML 1.0.0 into plain Ruby objects
+over the engine's DOM — `Hash`, `Array`, `String`, `Integer`, `Float`,
+`true`, `false` (TOML has no null); keys are Strings in document
+order. The four TOML date/time kinds (offset date-time, local
+date-time, local date, local time) stay the verbatim source-text
+`String`s the engine stores — the DOM tag text names the kind
+(`toml:offset-datetime` / `toml:local-datetime` / `toml:local-date` /
+`toml:local-time`) — never coerced to `Time`/`Date`. Malformed input
+raises `Yeptris::TOML::Error` carrying the engine's message with its
+1-based line:col plus `#line`, `#col` and `#status`. `available?`
+reports whether the loaded engine carries the face (`YEPTRIS_WITH_TOML`,
+on by default since v0.6.126).
+
+[source,ruby]
+----
+Yeptris::TOML.load("title = \"yeptris\"\ncount = 42\nwhen = 1979-05-27T07:32:00Z\n")
+# => {"title" => "yeptris", "count" => 42, "when" => "1979-05-27T07:32:00Z"}
+----
+
+=== JMESPath query (yeptris-ruby#538)
+
+`Yeptris::JMESPath.search(expression, data)` compiles the JMESPath
+expression once and evaluates it in one C pass over the engine, then
+materializes the result as plain Ruby objects. `data` is either:
+
+* a String of data text — strict JSON first (the engine's lazy-tape
+  route, no DOM materialization), otherwise YAML (the DOM route, YAML
+  1.2 core typing, first document of the stream; an empty stream is
+  `nil`);
+* a Ruby object — dumped through `Yeptris::JSON.dump` (the JSON data
+  model: symbol keys and `Date`/`Time` become strings) and evaluated
+  on the tape route.
+
+Engine failures raise `Yeptris::JMESPath::Error` subclasses:
+`SyntaxError`, `UnknownFunctionError` and `InvalidArityError`
+(compile), `InvalidTypeError` and `InvalidValueError` (evaluation) —
+each carrying `#status`, `#line` and `#col`. String data neither
+format parses raises `Yeptris::ParseError`; a Ruby object
+`JSON.dump` refuses raises `Yeptris::JSON::DumpError`. `available?`
+reports whether the loaded engine carries the face (v0.6.126+).
+
+[source,ruby]
+----
+src = '{"users":[{"name":"alice","admin":true},{"name":"bob","admin":false}]}'
+Yeptris::JMESPath.search("users[?admin].name", src)
+# => ["alice"]
+
+data = { "users" => [{ "name" => "alice", "admin" => true }] }
+Yeptris::JMESPath.search("users[0].name", data)
+# => "alice"
+----
 
 == Shipped beyond the original plan
 

@@ -573,13 +573,19 @@ module Yeptris
     end
 
     def last_error_message
+      detail, l, c = last_error_parts
+      l.positive? ? "#{detail} at line #{l}, column #{c}" : detail
+    end
+
+    # The error channel's parts: the message and the 1-based line/col
+    # (0/0 when the engine carries no position). One reader for every
+    # face that also wants the numbers (TOML's Error#line/#col, the
+    # JMESPath error classes).
+    def last_error_parts
       line = ::FFI::MemoryPointer.new(:uint32)
       col = ::FFI::MemoryPointer.new(:uint32)
       msg = yeptris_last_error(line, col)
-      detail = msg.to_s
-      l = line.read_uint32
-      c = col.read_uint32
-      l.positive? ? "#{detail} at line #{l}, column #{c}" : detail
+      [msg.to_s, line.read_uint32, col.read_uint32]
     end
 
     # Pinned enum values (test_abi): the constants the binding relies
@@ -807,6 +813,78 @@ module Yeptris
 
     EVENTS = !(@missing ||= []).include?(:yeptris_pull_new) &&
              !(@missing ||= []).include?(:yeptris_iterparse_new)
+
+    # ---- the TOML parse face (toml.h; engine 0.6.126+, #1950) ----
+    # One call parses a TOML 1.0.0 document into the shared DOM: opts
+    # is reserved and must be 0; NULL + *status on failure with the
+    # 1-based line:col on the error channel. Absent on older engines —
+    # the attach stub records the miss and the TOML face's capability
+    # probe gates with the friendly error at use.
+    attach_function :yeptris_toml_parse, %i[pointer size_t uint32 pointer], :yeptris_document
+    TOML = !(@missing ||= []).include?(:yeptris_toml_parse)
+
+    # ---- the JMESPath query face (jmespath.h; engine 0.6.126+, #1945) ----
+    # One compiled expression (the flat IR) evaluated in one C pass
+    # over a parsed document — a strict-JSON parse's lazy tape (no
+    # materialization) or the YAML/JSON DOM. A result is an immutable
+    # handle-indexed value tree (0 = root); the binding walks it by the
+    # frozen JmesValue offsets below, never Struct#[] (the #456 law).
+    typedef :pointer, :yeptris_jmespath
+    typedef :pointer, :yeptris_jmes_result
+    attach_function :yeptris_jmespath_compile, %i[pointer size_t pointer], :yeptris_jmespath
+    attach_function :yeptris_jmespath_free, [:yeptris_jmespath], :void
+    attach_function :yeptris_document_jmespath_eval,
+                    %i[yeptris_document yeptris_jmespath pointer], :yeptris_status
+    attach_function :yeptris_jmes_result_free, [:yeptris_jmes_result], :void
+    attach_function :yeptris_jmes_result_root, [:yeptris_jmes_result], :uint32
+    attach_function :yeptris_jmes_value,
+                    %i[yeptris_jmes_result uint32 pointer], :yeptris_status
+    attach_function :yeptris_jmes_array_at, %i[yeptris_jmes_result uint32 size_t], :uint32
+    attach_function :yeptris_jmes_object_at,
+                    %i[yeptris_jmes_result uint32 size_t pointer pointer pointer], :int
+
+    # error.h's appended JMESPATH status codes (ABI-pinned values;
+    # jmespath.h's compile classes 12-14, eval classes 15-16)
+    ERROR_JMESPATH_SYNTAX = 12
+    ERROR_JMESPATH_UNKNOWN_FUNCTION = 13
+    ERROR_JMESPATH_ARITY = 14
+    ERROR_JMESPATH_TYPE = 15
+    ERROR_JMESPATH_VALUE = 16
+
+    # yeptris_jmes_value (jmespath.h): ABI-frozen field order.
+    class JmesValue < ::FFI::Struct
+      layout :kind, :uint8, :b, :uint8, :is_int, :uint8, :reserved, :uint8,
+             :i64, :int64, :f64, :double,
+             :str, :pointer, :str_len, :size_t, :count, :size_t
+    end
+
+    # The value-view drain, Ractor boundary (the #456 law): the result
+    # materializer reads every field by these frozen offsets (get_uint8
+    # / get_int64 / get_double / get_pointer + read_c_size_t), never
+    # Struct#[] — ffi's per-layout field cache is written unsynchronized
+    # by every reader of a shared layout, and parallel Ractors tear a
+    # colliding slot.
+    JMES_VALUE_OFFSET = JmesValue.members.to_h do |member|
+      [member, JmesValue.offset_of(member)]
+    end.freeze
+
+    # YeptrisJmesKind (jmespath.h; appending-only, pinned by test_abi)
+    JMES_NULL = 0
+    JMES_BOOL = 1
+    JMES_NUMBER = 2
+    JMES_STRING = 3
+    JMES_ARRAY = 4
+    JMES_OBJECT = 5
+    JMES_NONE = 0xFFFFFFFF
+
+    JMESPATH = !(@missing ||= []).include?(:yeptris_jmespath_compile) &&
+               !(@missing ||= []).include?(:yeptris_jmespath_free) &&
+               !(@missing ||= []).include?(:yeptris_document_jmespath_eval) &&
+               !(@missing ||= []).include?(:yeptris_jmes_result_free) &&
+               !(@missing ||= []).include?(:yeptris_jmes_result_root) &&
+               !(@missing ||= []).include?(:yeptris_jmes_value) &&
+               !(@missing ||= []).include?(:yeptris_jmes_array_at) &&
+               !(@missing ||= []).include?(:yeptris_jmes_object_at)
 
 
     # The load-time essentials (the read path + the ownership

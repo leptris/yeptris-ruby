@@ -134,6 +134,8 @@ module Yeptris
   autoload :Schema, "yeptris/schema"
   autoload :Validation, "yeptris/validation"
   autoload :CBOR, "yeptris/cbor"
+  autoload :TOML, "yeptris/toml"
+  autoload :JMESPath, "yeptris/jmespath"
   autoload :Plan, "yeptris/plan"
   autoload :Events, "yeptris/events"
   autoload :Typed, "yeptris/typed"
