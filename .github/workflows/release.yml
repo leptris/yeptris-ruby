@@ -818,6 +818,9 @@ jobs:
           set -euo pipefail
           test -f "$RUNNER_TEMP/pgem-${{ matrix.name }}/gempath" || { echo "no platform gem this run"; exit 0; }
           GEM="$(cut -d= -f2 "$RUNNER_TEMP/pgem-${{ matrix.name }}/gempath")"
+          # the build script records the CONTAINER path (/work/...): this
+          # step runs on the host, where the mount is $RUNNER_TEMP:/work
+          GEM="${GEM/#\/work/$RUNNER_TEMP}"
           ENGINE_FLOOR="${{ matrix.engine_floor }}"
           NATIVE_FLOOR="${{ matrix.native_floor }}"
           command -v strings >/dev/null || { echo "::error::binutils/strings missing on this runner"; exit 1; }
