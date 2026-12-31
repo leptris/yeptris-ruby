@@ -279,6 +279,11 @@ RSpec.describe "Yeptris::Events chunk feed (#523)" do
     it "runs inside a child Ractor (recorder + push, caller-owned handles)" do
       prog = <<~'RUBY'
         require "yeptris"
+        # Resolve the Events autoload in the main Ractor before the
+        # worker Ractors spawn: a non-main Ractor cannot trigger an
+        # autoload (Ruby 3.1-3.3: Ractor::UnsafeError "require by
+        # autoload on non-main Ractor is not supported").
+        require "yeptris/events"
         if Gem::Version.new(RUBY_VERSION) < Gem::Version.new("3.1.0")
           puts "RACTOR SKIPPED: ruby 3.0"
           exit 0
