@@ -23,7 +23,7 @@
 # asked for the untypeable "Init_native-3", #157; the extconf's mkmf
 # target name IS this file name).
 #
-# Unix bundles link the same shape build-platform-gem.sh uses — no
+# Unix bundles link the same shape rakelib/native.rake uses — no
 # libruby DT_NEEDED (its absolute build-runner path dangles on user
 # machines; Ruby API symbols resolve from the host process), and
 # darwin links with -undefined dynamic_lookup.

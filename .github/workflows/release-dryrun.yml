@@ -1,0 +1,48 @@
+# The release rehearsal lane (leptris/.github issue #1): `publish: false`
+# runs the whole shared matrix — plan, toolchain, build, assemble,
+# verify — with no bump, no tag, no push, no release. Fires on every PR
+# that touches the release machinery; can also be dispatched by hand on
+# a branch.
+name: release-dryrun
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/release*.yml'
+      - '.github/workflows/gem-smoke.yml'
+      - 'lib/yeptris/supported.rb'
+      - 'lib/yeptris/version.rb'
+      - 'Rakefile'
+      - 'rakelib/**'
+      - 'ext/**'
+      - 'scripts/gem_smoke.rb'
+      - 'scripts/gem_verify.rb'
+      - 'yeptris.gemspec'
+      - 'Gemfile'
+  workflow_dispatch:
+
+concurrency:
+  group: release-dryrun-${{ github.ref }}
+  cancel-in-progress: true
+
+# read-only is enough: `publish: false` skips every write step (no bump
+# commit, no tag, no push, no release) and the reusable workflow inherits
+# the caller's grant instead of requesting write for them — requesting
+# write in a called workflow fails the whole run at startup when the
+# caller grants read-only. actions: read is for download-artifact.
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  release:
+    uses: leptris/.github/.github/workflows/native-gem-release.yml@main
+    with:
+      gem: yeptris
+      engine_repo: leptris/yeptris
+      # empty: the Rakefile's lockstep pin derives the engine tag from
+      # VERSION (0.6.126.0 -> v0.6.126)
+      engine_version: ''
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      publish: false
+    secrets: inherit

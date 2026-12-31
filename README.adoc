@@ -227,11 +227,13 @@ uses it); a missing build falls back to the FFI ladder — the gem
 installs without compiling, and a bundle built by any other minor is
 never attempted (the wrong-ABI guard).
 
-Platform gems ship one bundle per supported minor (`SUPPORTED_MINORS`:
-3.3, 3.4, 4.0, 4.1). The Windows ucrt gems carry 4.1 too since
-RubyInstaller-4.1.0-1 / setup-ruby v1.352.0 (yeptris-ruby#526):
-x64-mingw-ucrt 3.3–4.1, aarch64-mingw-ucrt 3.4–4.1; the mingw32 leg
-(Ruby 3.0) carries 3.0 only.
+Platform gems ship one bundle per supported minor, declared per
+platform in `lib/yeptris/supported.rb` — the release SSOT the shared
+`native-gem-release` workflow's plan job reads (default 3.3, 3.4, 4.0,
+4.1; s390x builds 3.2 only, riscv64 3.3 only, the legacy x64-mingw32
+3.0, x64-mingw-ucrt 3.3–4.1, aarch64-mingw-ucrt 3.4–4.1). The Windows
+ucrt gems carry 4.1 since RubyInstaller-4.1.0-1 / setup-ruby v1.352.0
+(yeptris-ruby#526); the mingw32 leg (Ruby 3.0) carries 3.0 only.
 
 === Node routes: NativeNode and the FFI fallback (yeptris-ruby#522)
 
@@ -256,8 +258,8 @@ dir, the system dirs, the cwd, PATH) — a gem's `lib/` is never searched
 — so a renamed copy cannot satisfy a bundle's import and `require
 "yeptris"` silently drops onto the FFI ladder (yeptris-ruby#528: the
 0.6.120.0 ucrt gems shipped `lib/libyeptris.dll` against import
-`yeptris.dll`). The packaging script and the artifact smoke both gate
-on that equality.
+`yeptris.dll`). `rake native:ext` and the installed-gem smoke
+(`scripts/gem_smoke.rb`) both gate on that equality.
 
 === Incremental chunk feed and push events (yeptris-ruby#523)
 
@@ -398,5 +400,7 @@ Yeptris::JMESPath.search("users[0].name", data)
    `Yeptris::Psych::DisallowedClass`; alias use without `aliases:
    true` raises `Yeptris::Psych::AliasesError`.
 * Lockstep versioning with the C library
-  (`{c-semver}.{gem-patch}`); releases published from the C repo's
-  workflow through the RubyGems trusted publisher.
+  (`{c-semver}.{gem-patch}`); releases run through the org's shared
+  native-gem-release workflow (this repo's `release.yml` is a thin
+  caller in `leptris/.github`) and publish through the RubyGems
+  trusted publisher.

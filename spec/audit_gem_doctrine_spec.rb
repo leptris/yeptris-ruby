@@ -3,7 +3,7 @@
 # #169: the packaging-doctrine gate — every gem carries the engine
 # build inputs; platform gems carry the prebuilt binary beside them.
 # These specs exercise the gate itself against synthetic gems (the
-# real assemblies run it in build-platform-gem.sh).
+# real assemblies run it in rakelib/native.rake).
 require "tmpdir"
 require "fileutils"
 require "rubygems/package"

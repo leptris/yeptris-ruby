@@ -184,23 +184,32 @@ RSpec.describe "the native-layer contract" do
     end
   end
 
-  describe "the packaging pipeline pin (extconf -> script -> loader)" do
+  describe "the packaging pipeline pin (extconf -> rakelib -> loader)" do
     # run 45397564333's failure class: the extension built its per-minor
     # bundle fine and every packaging leg still died at "no ext bundle
-    # native_<minor>.<ext>" — the script checked a repo-root-relative
+    # native_<minor>.<ext>" — the old script checked a repo-root-relative
     # path while its CWD was still ext/yeptris_native, and the windows
     # block asked for a .dll mkmf never emits (its windows bundle is
     # .so, DLEXT). The pipeline's name derivations (extconf target,
-    # script stage path, loader feature) must agree, the script's CWD
-    # must be the repo root before its existence checks, and the ext
-    # must export Init_yeptris_native_<minor> for every minor a leg can
-    # name — the gem-namespaced symbol that cannot collide with
+    # rakelib stage path, loader feature) must agree, and the ext must
+    # export Init_yeptris_native_<minor> for every minor a leg can name —
+    # the gem-namespaced symbol that cannot collide with
     # leptris's/teptris's Init_native_<minor> under RTLD_GLOBAL.
 
     let(:extconf) { File.read(File.expand_path("../ext/yeptris_native/extconf.rb", __dir__)) }
-    let(:script) { File.read(File.expand_path("../scripts/build-platform-gem.sh", __dir__)) }
+    let(:rake) { File.read(File.expand_path("../rakelib/native.rake", __dir__)) }
     let(:ext_src) { File.read(File.expand_path("../ext/yeptris_native/yeptris_native.c", __dir__)) }
     let(:supported_minors) { File.read(File.expand_path("../SUPPORTED_MINORS", __dir__)).split }
+
+    it "stages the windows engine under its own name (the bundles' import name; no rename)" do
+      # yeptris-ruby#528: the DLL's base name must equal the import name
+      # recorded in the bundles (ld records the DLL's internal export
+      # name: yeptris.dll on the ucrt/MSVC legs, libyeptris.dll on the
+      # mingw32 leg). The staged file keeps that basename; the rakelib
+      # never aliases to libyeptris.dll nor adds a beside-the-bundle copy.
+      expect(rake).to include("dest = File.join(root, \"lib\", File.basename(lib))")
+      expect(rake).not_to include('File.join(root, "lib", "libyeptris.dll")')
+    end
 
     it "derives the extconf target minor exactly like NativeLayout" do
       # mkmf's target name IS the staged file name and the Init_ symbol
@@ -211,22 +220,24 @@ RSpec.describe "the native-layer contract" do
     end
 
     it "stages the bundle flat at lib/yeptris/ (contract clause 2)" do
-      expect(script).to include('cp "ext/yeptris_native/$EXT" "lib/yeptris/$EXT"')
+      expect(rake).to include('File.join(root, "lib", "yeptris", File.basename(artifact))')
     end
 
-    it "checks the ext bundle from the repo root (cd BEFORE the existence gate)" do
-      group_i = script.index("::group::Stage and build the platform gem")
-      gate_i = script.index("ERROR: no ext bundle", group_i)
-      cd_i = script.index('cd "$WORK/yeptris-ruby"', group_i)
-      expect(gate_i).to be > group_i
-      expect(cd_i).to be > group_i
-      expect(cd_i).to be < gate_i
+    it "builds the extension in ext/yeptris_native, then gates and stages the artifact" do
+      # the extconf target lives in ext/yeptris_native; the rakelib finds
+      # the artifact there by the mkmf-emitted name (DLEXT .so on
+      # windows too — never a hardcoded .dll), checks it, then copies it
+      # to the flat lib/yeptris/ layout
+      expect(rake).to include("Dir.chdir(ext)")
+      expect(rake).to include('Dir.glob(File.join(ext, "yeptris_native_#{minor_us}.{so,bundle,dll}"))')
+      expect(rake).to include("verify_ext_artifact!(artifact)")
+      expect(rake).to include("Yeptris::PrereleaseRubyGate.check!")
     end
 
     it "stages the windows bundle under the mkmf-emitted name (no hardcoded .dll)" do
-      expect(script).not_to include('BUNDLE="native_${MINOR_US}.dll"')
-      expect(script).not_to include('BUNDLE="yeptris_native_${MINOR_US}.dll"')
-      expect(script).to include('BUNDLE="$ARTIFACT"')
+      expect(rake).not_to include("yeptris_native_${MINOR_US}.dll")
+      expect(rake).not_to include('BUNDLE="yeptris_native_${MINOR_US}.dll"')
+      expect(rake).to include('yeptris_native_#{minor_us}.{so,bundle,dll}')
     end
 
     it "exports Init_yeptris_native_<minor> for every SUPPORTED_MINORS member" do
@@ -263,28 +274,34 @@ RSpec.describe "the native-layer contract" do
     # the FFI ladder in silence (serialbench 2026-12-27: 0.08-0.14x with
     # the FFI-ladder allocation signature).
 
-    let(:script) { File.read(File.expand_path("../scripts/build-platform-gem.sh", __dir__)) }
+    let(:rake) { File.read(File.expand_path("../rakelib/native.rake", __dir__)) }
     let(:native_extconf) { File.read(File.expand_path("../ext/yeptris_native/extconf.rb", __dir__)) }
     let(:engine_extconf) { File.read(File.expand_path("../ext/libyeptris/extconf.rb", __dir__)) }
     let(:smoke) { File.read(File.expand_path("../scripts/gem-smoke.rb", __dir__)) }
+    let(:gem_smoke_rb) { File.read(File.expand_path("../scripts/gem_smoke.rb", __dir__)) }
     let(:release) { File.read(File.expand_path("../.github/workflows/release.yml", __dir__)) }
+    let(:gem_smoke_yml) { File.read(File.expand_path("../.github/workflows/gem-smoke.yml", __dir__)) }
     let(:ci) { File.read(File.expand_path("../.github/workflows/ci.yml", __dir__)) }
 
     it "stages the engine under its own basename, never renamed" do
       # the build's own name IS the import name: yeptris.dll on the
       # ucrt/MSVC legs, libyeptris.dll on the mingw32 leg (gcc keeps the
       # prefix and that leg's extconf links the DLL directly)
-      expect(script).to include('cp "$LIB" "lib/$(basename "$LIB")"')
-      expect(script).not_to include('cp "$LIB" lib/libyeptris.dll')
-      expect(script).not_to include('cp "$LIB" "$(dirname "$LIB")/libyeptris.dll"')
+      expect(rake).to include("dest = File.join(root, \"lib\", File.basename(lib))")
+      expect(rake).not_to include('File.join(root, "lib", "libyeptris.dll")')
+      expect(rake).not_to include('FileUtils.cp(lib, File.join(root, "lib", "libyeptris.dll"))')
     end
 
     it "refuses a bundle whose engine import names no shipped file" do
       # the gate that would have refused 0.6.120.0's ucrt gems: a bare
       # byte scan of the PE import directory (plain ASCII) — no
-      # llvm/objdump on the runner
-      expect(script).to include("Verify the Windows engine import name")
-      expect(script).to include("yeptris-ruby #528")
+      # llvm/objdump on the runner. One copy in rakelib/native.rake
+      # (rake native:ext on the windows host cells), one in the
+      # installed-gem smoke (scripts/gem_smoke.rb).
+      expect(rake).to include("verify_windows_import!(artifact)")
+      expect(rake).to include("imports no yeptris*.dll")
+      expect(rake).to include("yeptris-ruby #528")
+      expect(gem_smoke_rb).to include('defined?(Yeptris::Native)')
     end
 
     it "teaches both extconfs the import-name spelling" do
@@ -299,23 +316,24 @@ RSpec.describe "the native-layer contract" do
       expect(native_extconf).not_to match(/FileUtils\.cp\(lib, File\.dirname\(lib\)/)
     end
 
-    it "hands the release legs the engine by its real name" do
-      expect(release).to include('echo "YEPTRIS_LIB_PATH=$(cygpath -m "$LIB")" >> "$GITHUB_ENV"')
-      expect(release).not_to include('cp "$LIB" "$(dirname "$LIB")/libyeptris.dll"')
-      expect(release).not_to include("$(dirname \"$LIB\")/libyeptris.dll")
+    it "hands the build to the shared native-gem-release workflow (thin caller)" do
+      expect(release).to include("uses: leptris/.github/.github/workflows/native-gem-release.yml@main")
+      expect(release).to include("gem: yeptris")
+      expect(release).to include("engine_repo: leptris/yeptris")
+      expect(release).to include("publish: true")
+      expect(release).not_to include("build-platform-gem")
+      expect(release).not_to include("YEPTRIS_LIB_PATH")
     end
 
-    it "fails the release smoke instead of echoing over it" do
-      # the old `test -f gempath && smoke-gem.sh ... || echo "no platform
-      # gem this run"` chained a FAILED smoke into the same echo, so
-      # "the native materializer did not ride" stayed green for months
-      expect(release).not_to include('|| echo "no platform gem this run"')
-      expect(release).to include('if [ ! -f "$RUNNER_TEMP/pgem/gempath" ]; then')
-      expect(release).to include('scripts/smoke-gem.sh "$(cut -d= -f2 "$RUNNER_TEMP/pgem/gempath")" "$(pwd)"')
-      # the smoke must self-locate the SHIPPED engine: an inherited
-      # YEPTRIS_LIB_PATH loads the build tree's copy and the gem could
-      # ship any file name
-      expect(release).to include("unset YEPTRIS_LIB_PATH")
+    it "hands the post-publish smoke to the shared native-gem-smoke workflow (thin caller)" do
+      expect(gem_smoke_yml).to include("uses: leptris/.github/.github/workflows/native-gem-smoke.yml@main")
+      expect(gem_smoke_yml).to include("gem: yeptris")
+      expect(gem_smoke_yml).to include("workflows: [release]")
+      expect(gem_smoke_yml).to include("secrets: inherit")
+      # the native-load hard gate (#514) lives in the repo's smoke script
+      expect(gem_smoke_rb).to include("the native materializer did not ride")
+      expect(gem_smoke_rb).to include("defined?(Yeptris::Native)")
+      expect(gem_smoke_rb).to include("ships no")
     end
 
     it "gates the artifact smoke on the import name (hard, named files)" do
@@ -364,23 +382,26 @@ RSpec.describe "the native-layer contract" do
   end
 
   describe "the linux gnu platform tags (musl resolution)" do
-    let(:script) { File.read(File.expand_path("../scripts/build-platform-gem.sh", __dir__)) }
+    let(:rake) { File.read(File.expand_path("../rakelib/native.rake", __dir__)) }
     let(:workflow) { File.read(File.expand_path("../.github/workflows/release.yml", __dir__)) }
 
-    it "stamps glibc linux builds with an explicit gnu libc version" do
+    it "packs canonical libc-explicit platform names from the SSOT, never a local rewrite" do
       # a versionless linux platform (x86_64-linux) matches musl hosts
       # too (the Gem::Platform#=== linux wildcard), so Alpine's bundler
-      # could resolve the glibc gem over the musl one. The gnu build
-      # must stamp -linux-gnu / -linux-gnueabihf; musl legs keep -musl.
-      expect(script).to include('!p.version.to_s.include?("musl")')
-      expect(script).to include('v.start_with?("gnu") ? v : "gnu" + v')
-      # ONE platform assignment: RubyGems <= 3.5 serializes the FIRST
-      # assigned platform (@original_platform) into the gem metadata,
-      # so a second spec.platform= left the metadata with the
-      # unmodified local platform (0.6.119.1's -linux-gnu-named gems
-      # registered as x86_64-linux / aarch64-linux / s390x-linux).
-      expect(script).to include("spec.platform = p")
-      expect(script).not_to include("spec.platform = Gem::Platform.local")
+      # could resolve the glibc gem over the musl one. The canonical
+      # names in lib/yeptris/supported.rb ARE the libc-explicit stamp
+      # (-linux-gnu / -linux-musl), and the rakelib assigns spec.platform
+      # ONCE from the task argument (RubyGems <= 3.5 serializes the first
+      # assignment into the gem metadata).
+      expect(rake).to include("spec.platform = Gem::Platform.new(platform)")
+      expect(rake).not_to include("spec.platform = Gem::Platform.local")
+      %w[x86_64 aarch64 arm].each do |cpu|
+        expect(Yeptris::Supported.platforms).to include("#{cpu}-linux-gnu",
+                                                        "#{cpu}-linux-musl")
+      end
+      expect(Yeptris::Supported.platforms).to include("powerpc64le-linux-gnu",
+                                                      "s390x-linux-gnu",
+                                                      "riscv64-linux-gnu")
     end
 
     it "the gnu platform matches a glibc runtime and never a musl one" do
@@ -396,57 +417,159 @@ RSpec.describe "the native-layer contract" do
       arm = Gem::Platform.new("arm-linux-gnueabihf")
       expect(arm =~ Gem::Platform.new("arm-linux-gnueabihf")).to be_truthy
       expect(arm =~ Gem::Platform.new("arm-linux-musleabihf")).to be_falsy
+      # the canonical arm spellings name the same hosts as the historical
+      # -gnueabihf / -musleabihf tags the 0.6.126.0 gems carried
+      expect(Gem::Platform.new("arm-linux-gnu") =~ arm).to be_truthy
+      musl_arm = Gem::Platform.new("arm-linux-musleabihf")
+      expect(Gem::Platform.new("arm-linux-musl") =~ musl_arm).to be_truthy
     end
 
-    it "lists the gnu platform names in the release completeness gate" do
-      %w[aarch64-linux-gnu arm-linux-gnueabihf powerpc64le-linux-gnu
+    it "lists the canonical gnu platform names in the release SSOT (never a workflow)" do
+      %w[aarch64-linux-gnu arm-linux-gnu powerpc64le-linux-gnu
          riscv64-linux-gnu s390x-linux-gnu x86_64-linux-gnu].each do |p|
-        expect(workflow).to include(p)
+        expect(Yeptris::Supported.platforms).to include(p)
       end
-      expect(workflow).not_to include("arm-linux-eabihf")
+      expect(Yeptris::Supported.platforms).not_to include("arm-linux-eabihf")
+      expect(Yeptris::Supported.platforms).not_to include("ppc64le-linux-gnu")
+      # the thin caller inlines no platform list (leptris/.github issue #1)
+      %w[aarch64-linux-gnu arm-linux-gnu powerpc64le-linux-gnu
+         riscv64-linux-gnu s390x-linux-gnu x86_64-linux-gnu arm-linux-eabihf].each do |p|
+        expect(workflow).not_to include(p)
+      end
+    end
+  end
+
+  describe "the release SSOT (lib/yeptris/supported.rb)" do
+    let(:supported) { Yeptris::Supported }
+    let(:root) { File.expand_path("..", __dir__) }
+    let(:rake) { File.read(File.expand_path("../rakelib/native.rake", __dir__)) }
+
+    it "loads standalone with no gem dependencies" do
+      require "open3"
+      out, st = Open3.capture2e(
+        RbConfig.ruby, "-I", File.join(root, "lib"),
+        "-ryeptris/supported", "-e",
+        'print Yeptris::Supported.platforms.length, " ", Yeptris::Supported.glibc_floor_for("x86_64-linux-gnu")'
+      )
+      expect(st).to be_success, out
+      expect(out).to eq("#{supported.platforms.length} 17")
+    end
+
+    it "names every platform canonically (RubyGems-canonical spellings)" do
+      expect(supported.platforms).not_to be_empty
+      supported.platforms.each do |p|
+        parsed = Gem::Platform.new(p).to_s
+        # RubyGems 3.2 (Ruby 3.0) strips a -gnu suffix at parse time
+        # (its linux regex is /linux-?((?!gnu)\w+)?/); the libc-aware
+        # parsing is RubyGems 3.3+ (the guard in the gnu-platform
+        # example below). Both spellings name the same host.
+        allowed = [p]
+        allowed << p.sub(/-gnu\z/, "") if p.end_with?("-linux-gnu")
+        expect(allowed).to include(parsed), "#{p.inspect} parsed as #{parsed.inspect}"
+      end
+    end
+
+    it "gives every platform a non-empty minor set and a full minors_map" do
+      supported.platforms.each do |p|
+        expect(supported.minors_for(p)).not_to be_empty
+        expect(supported.minors_for(p)).to all(match(/\A\d+\.\d+\z/))
+      end
+      entries = supported.minors_map.split
+      expect(entries.length).to eq(supported.platforms.length)
+      entries.each do |entry|
+        plat, minors = entry.split(":")
+        expect(supported.platforms).to include(plat)
+        expect(minors.split("_")).to eq(supported.minors_for(plat))
+      end
+    end
+
+    it "keeps the documented per-platform policy (the 0.6.126.0 shipped set)" do
+      expect(supported.platforms.length).to eq(14)
+      expect(supported.minors_for("s390x-linux-gnu")).to eq(%w[3.2])
+      expect(supported.minors_for("riscv64-linux-gnu")).to eq(%w[3.3])
+      expect(supported.minors_for("x64-mingw32")).to eq(%w[3.0])
+      expect(supported.minors_for("x64-mingw-ucrt")).to eq(%w[3.3 3.4 4.0 4.1])
+      expect(supported.minors_for("aarch64-mingw-ucrt")).to eq(%w[3.4 4.0 4.1])
+      expect(supported.minors_for("x86_64-linux-gnu")).to eq(%w[3.3 3.4 4.0 4.1])
+      expect(supported.minors_for("arm-linux-gnu")).to eq(%w[3.3 3.4 4.0 4.1])
+      expect(supported.platforms).not_to include("s390x-linux-musl")
+    end
+
+    it "carries the Windows 4.1 ucrt bundles (yeptris-ruby#526)" do
+      expect(supported.minors_for("x64-mingw-ucrt")).to include("4.1")
+      expect(supported.minors_for("aarch64-mingw-ucrt")).to include("4.1")
+      expect(supported.minors_for("x64-mingw32")).not_to include("4.1")
+    end
+
+    it "declares a glibc floor for exactly the gnu platforms (the arm bullseye fix)" do
+      expect(supported.glibc_floor_for("x86_64-linux-gnu")).to eq(17)
+      expect(supported.glibc_floor_for("aarch64-linux-gnu")).to eq(17)
+      # teptris-ruby#244: the arm engine compiles in the first-minor
+      # bullseye container (glibc 2.31); a bookworm re-bind is 2.34
+      expect(supported.glibc_floor_for("arm-linux-gnu")).to eq(31)
+      expect(supported.glibc_floor_for("powerpc64le-linux-gnu")).to eq(36)
+      expect(supported.glibc_floor_for("s390x-linux-gnu")).to eq(36)
+      expect(supported.glibc_floor_for("riscv64-linux-gnu")).to eq(41)
+      supported.platforms.each do |p|
+        floor = supported.glibc_floor_for(p)
+        if p.end_with?("-linux-gnu")
+          expect(floor).to be_a(Integer)
+        else
+          expect(floor).to be_nil, "#{p} must not declare a glibc floor"
+        end
+      end
+    end
+
+    it "keeps the legacy SUPPORTED_MINORS file in step with DEFAULT_MINORS" do
+      file = File.read(File.join(root, "SUPPORTED_MINORS")).split
+      expect(file).to eq(Yeptris::Supported::DEFAULT_MINORS)
+    end
+
+    it "packs platform gems from the canonical platform argument, toolchain-free" do
+      expect(rake).to include("spec.platform = Gem::Platform.new(platform)")
+      expect(rake).to include("spec.extensions = []")
+      expect(rake).to include("spec.extensions = [\"ext/libyeptris/extconf.rb\", \"ext/yeptris_native/extconf.rb\"]")
     end
   end
 
   describe "the Windows Ruby 4.1 native bundle (yeptris-ruby#526)" do
     # RubyInstaller-4.1.0-1 (2026-12-26) + setup-ruby v1.352.0 put the
     # Windows 4.1 ucrt toolchain in reach, so the ucrt gems carry
-    # yeptris_native_4_1.so like every other minor — no cross-build
-    # dock image is involved (its Ubuntu 22.04 base would move the gnu
-    # floor; the running Ruby compiles its own bundle on Windows).
+    # yeptris_native_4_1.so like every other minor — the shared train
+    # builds it on the windows runners through setup-ruby (no cross-build
+    # dock image is involved; the running Ruby compiles its own bundle).
     let(:release) { File.read(File.expand_path("../.github/workflows/release.yml", __dir__)) }
     let(:gem_smoke) { File.read(File.expand_path("../.github/workflows/gem-smoke.yml", __dir__)) }
-    let(:gem_smoke_rb) { File.read(File.expand_path("../scripts/gem-smoke.rb", __dir__)) }
+    let(:gem_smoke_rb) { File.read(File.expand_path("../scripts/gem_smoke.rb", __dir__)) }
     let(:readme) { File.read(File.expand_path("../README.adoc", __dir__), encoding: "UTF-8") }
     let(:ci) { File.read(File.expand_path("../.github/workflows/ci.yml", __dir__)) }
+    let(:supported) { Yeptris::Supported }
 
-    it "builds the Windows 4.1 DLL from the ucrt per-minor steps" do
-      expect(release).to include("Per-minor native DLL 4.1 (Windows)")
-      expect(release).to include("Build native DLL 4.1")
-      # the step pair runs on both ucrt legs (windows-latest and
-      # windows-11-arm), never on the x64-mingw32 (ruby 3.0) leg
-      step = release[/- name: Per-minor native DLL 4\.1 \(Windows\)\n(.*?)\n      - name: Build native DLL 4\.1/m, 1]
-      expect(step).not_to be_nil
-      expect(step).to include("runner.os == 'Windows'")
-      expect(step).to include("(matrix.ruby-version || '3.3') != '4.1'")
-      expect(step).to include("(matrix.ruby-version || '3.3') != '3.0'")
-      expect(step).to include("ruby-version: '4.1'")
-      # a missed 4.1 toolchain must fail the leg, not silently rebuild
-      # the previous minor's bundle
-      expect(step).not_to include("continue-on-error")
+    it "declares 4.1 in the SSOT for the ucrt legs (the plan builds it from there)" do
+      expect(supported.minors_for("x64-mingw-ucrt")).to include("4.1")
+      expect(supported.minors_for("aarch64-mingw-ucrt")).to include("4.1")
+      expect(supported.minors_for("x64-mingw32")).to eq(%w[3.0])
     end
 
-    it "adds the Windows 4.1 gem-smoke legs with the abort-unless-native gate" do
-      expect(gem_smoke).to include('platform: x64-mingw-ucrt,     ruby: "4.1"')
-      expect(gem_smoke).to include('platform: aarch64-mingw-ucrt, ruby: "4.1"')
-      expect(gem_smoke).to include("YEPTRIS_REQUIRE_NATIVE")
-      expect(gem_smoke_rb).to include('ENV["YEPTRIS_REQUIRE_NATIVE"] == "1"')
-      expect(gem_smoke_rb).to include("SMOKE FAIL native materializer not riding")
+    it "puts the native-activation hard gate in the smoke script (yeptris-ruby#514)" do
+      expect(gem_smoke_rb).to include("defined?(Yeptris::Native)")
+      expect(gem_smoke_rb).to include('yeptris_native_#{minor_us}')
+      expect(gem_smoke_rb).to include("the native materializer did not ride")
+      expect(gem_smoke_rb).to include("the FFI")
     end
 
-    it "gates the packaged Windows gems on their per-platform minor sets" do
-      expect(release).to include('*x64-mingw-ucrt*)     expected="3.3 3.4 4.0 4.1"')
-      expect(release).to include('*aarch64-mingw-ucrt*) expected="3.4 4.0 4.1"')
-      expect(release).to include('*x64-mingw32*)        expected="3.0"')
+    it "delegates the release, smoke and parity lanes to the shared org workflows" do
+      expect(release).to include("uses: leptris/.github/.github/workflows/native-gem-release.yml@main")
+      expect(gem_smoke).to include("uses: leptris/.github/.github/workflows/native-gem-smoke.yml@main")
+      # the callers inline no platform/minor list (the SSOT owns them)
+      %w[x64-mingw-ucrt aarch64-mingw-ucrt x64-mingw32].each do |p|
+        expect(release).not_to include(p)
+        expect(gem_smoke).not_to include(p)
+      end
+      parity = File.read(File.expand_path("../.github/workflows/parity.yml", __dir__))
+      expect(parity).to include("binding: yeptris-ruby")
+      expect(parity).to include("engine_ref: v0.6.126")
+      expect(parity).to include("report_only: true")
     end
 
     it "runs the Windows 4.1 spec legs at the merge (main push)" do
