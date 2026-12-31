@@ -108,6 +108,19 @@ RSpec.describe "leptris co-load (the RTLD_GLOBAL Init collision)" do
     bundle = dev_bundle
     skip "no dev-built native bundle at #{bundle} — build ext/yeptris_native first" unless File.file?(bundle)
 
+    # fiddle drives the child's RTLD_GLOBAL dlopen; it left the default
+    # gems in Ruby 4.1 (and is not in this gem's Gemfile), so probe it
+    # here and skip the lane where it is absent instead of failing the
+    # child's `ruby -rfiddle` with LoadError.
+    fiddle_lib = begin
+      require "fiddle"
+      feature = $LOADED_FEATURES.find { |f| f.end_with?("/fiddle.rb") }
+      feature && File.dirname(feature)
+    rescue LoadError
+      nil
+    end
+    skip "fiddle is not available on Ruby #{RUBY_VERSION} — the synthetic preemption lane is absent" if fiddle_lib.nil?
+
     cc = Shellwords.split(RbConfig::CONFIG["CC"].to_s)
     skip "no C compiler to build the synthetic Init_native library" if cc.empty? ||
                                                                      !system(*cc, "--version", out: File::NULL, err: File::NULL)
@@ -121,6 +134,7 @@ RSpec.describe "leptris co-load (the RTLD_GLOBAL Init collision)" do
 
       argv = [RbConfig.ruby, "-rfiddle"]
       argv += ["-I", repo_lib]
+      argv += ["-I", fiddle_lib]
       argv += ["-I", ffi_lib_dir] if ffi_lib_dir
       argv += ["-e", 'Fiddle::Handle.new(ARGV[0], Fiddle::RTLD_GLOBAL | Fiddle::RTLD_LAZY); ' \
                      'require "yeptris"; exit(defined?(::Yeptris::Native) ? 0 : 1)', so_file]

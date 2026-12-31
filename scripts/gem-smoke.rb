@@ -197,8 +197,19 @@ end
 # leptris gem installed. The bundle's init body is file-local/static
 # now: there is no PLT hop to preempt.
 if RUBY_PLATFORM =~ /linux/
+  # fiddle drives the child's RTLD_GLOBAL dlopen; it left the default
+  # gems in Ruby 4.1 (and is not in this gem's Gemfile), so probe it and
+  # skip the lane where absent instead of failing the child's -rfiddle.
+  fiddle_feature = begin
+    require "fiddle"
+    $LOADED_FEATURES.find { |f| f.end_with?("/fiddle.rb") }
+  rescue LoadError
+    nil
+  end
   cc = RbConfig::CONFIG["CC"].to_s.split
-  if cc.empty? || !system(*cc, "--version", out: File::NULL, err: File::NULL)
+  if fiddle_feature.nil?
+    puts "preemption lane: skipped (fiddle is not available on Ruby #{RUBY_VERSION})"
+  elsif cc.empty? || !system(*cc, "--version", out: File::NULL, err: File::NULL)
     puts "preemption lane: skipped (no C compiler)"
   else
     require "tmpdir"
@@ -216,6 +227,7 @@ if RUBY_PLATFORM =~ /linux/
             'require "yeptris"; exit(defined?(::Yeptris::Native) ? 0 : 1)'
       argv = [RbConfig.ruby]
       argv += ["-I", File.expand_path("../lib", __dir__)] if ENV["YEPTRIS_SMOKE_REPO_LIB"]
+      argv += ["-I", File.dirname(fiddle_feature)]
       argv += ["-I", File.dirname(ffi_feature)] if ffi_feature
       argv += ["-e", pre, so_file]
       out = IO.popen(co_load_child_env, argv, err: [:child, :out], &:read)
