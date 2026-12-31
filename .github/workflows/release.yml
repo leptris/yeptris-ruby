@@ -1,14 +1,25 @@
-# The yeptris-ruby release train (leptris/.github issue #1): a thin
-# caller of the org-owned reusable native-gem-release workflow.
-# Everything — the version bump landing on the default branch, the tag,
-# the SSOT plan, docker toolchain resolution, every platform build cell,
-# assemble + gates, the pre-publish verify, RubyGems Trusted Publishing
-# + the GitHub release with the gem assets — lives once, in
-# leptris/.github/.github/workflows/native-gem-release.yml.
+# The yeptris-ruby release train (leptris/.github issue #1): the caller
+# owns the version bump + tag and the publish job, and calls the
+# org-owned reusable native-gem-release workflow with `publish: false`
+# for the build train (SSOT plan, run-time docker toolchain resolution,
+# every platform build cell, assemble + gates, the pre-publish verify,
+# the completeness + parity gate).
 #
-# Contract: docs/ruby-native-release.md in leptris/.github. The gem's
-# SSOT is lib/yeptris/supported.rb; the Rake entry points the workflow
-# calls live in rakelib/native.rake.
+# RubyGems Trusted Publishing matches the OIDC job_workflow_ref claim,
+# which for a job defined in a called workflow names the CALLED workflow
+# file — so the publish job MUST stay in this file (the same reason
+# teptris-ruby's release.yml keeps its publish job; the shared train
+# documents the rule). A publish: true caller fails at
+# configure-rubygems-credentials with "No trusted publisher configured
+# for this workflow".
+#
+# Contract: docs/ruby-native-release.md in leptris/.github. The gem's SSOT
+# (platforms, per-platform minors, glibc floors) is
+# lib/yeptris/supported.rb; the Rake entry points the workflow calls live in
+# rakelib/native.rake.
+#
+# engine_version is passed empty to the build train: the Rakefile's
+# lockstep pin derives the engine tag from VERSION (0.6.127.0 -> v0.6.127).
 name: release
 
 on:
@@ -18,19 +29,24 @@ on:
         description: 'Version to release (x.y.z[.w], or major/minor/patch). Empty = current VERSION (tag + build only).'
         type: string
         required: false
+      publish_run_id:
+        description: 'Resume a publish: reuse the pkg-* gem artifacts of this existing release run id (bump + build are skipped). Used when a run built and verified every gem but its publish step failed. Empty = normal release.'
+        type: string
+        required: false
 
 # ONE global release group per repo, cancel-in-progress: false — a
-# reusable workflow cannot declare workflow-level concurrency, so the
-# caller owns it. A duplicate QUEUES behind an in-flight publish
-# instead of cancelling it; never a version-interpolated group.
+# duplicate QUEUES behind an in-flight publish instead of cancelling it
+# (the 1.9.359 train: a duplicate dispatch cancelled the original run
+# mid-release and stranded the publication); never a version-interpolated
+# group, which lets two releases race.
 concurrency:
   group: release
   cancel-in-progress: false
 
-# The union the shared workflow's write jobs need (bump: contents +
-# pull-requests write; publish: contents + id-token write; artifacts:
-# actions read). A called workflow's job permissions are validated
-# statically against the caller's grant at startup.
+# contents: write        the bump commit + tag + the GitHub release
+# id-token: write        RubyGems Trusted Publishing (OIDC)
+# pull-requests: write   the release-branch bump PR (protected default branch)
+# actions: read          artifact access in the build train
 permissions:
   contents: write
   id-token: write
@@ -38,17 +54,309 @@ permissions:
   actions: read
 
 jobs:
-  release:
+  # The version bump + tag. RubyGems Trusted Publishing matches the
+  # OIDC job_workflow_ref of the workflow that DEFINES the publish job
+  # — yeptris-ruby's release.yml — so the bump and the publish job
+  # both live here; the shared build train runs with publish: false.
+  bump:
+    if: github.event_name != 'workflow_dispatch' || inputs.publish_run_id == ''
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.release.outputs.sha }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch || 'main' }}
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+
+      - name: Resolve the release version
+        id: version
+        shell: bash
+        env:
+          NEXT_VERSION: ${{ inputs.next_version }}
+        run: |
+          set -euo pipefail
+          version_file="lib/yeptris/version.rb"
+          current=$(ruby -e 'm = File.read(ARGV[0]).match(/VERSION\s*=\s*"([^"]+)"/); abort "no VERSION constant in #{ARGV[0]}" unless m; print m[1]' "$version_file")
+          input="${NEXT_VERSION}"
+          if [ -z "$input" ] || [ "$input" = "null" ]; then
+            candidate="$current"
+          elif [[ "$input" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            candidate="$input"
+          elif [[ "$input" =~ ^(major|minor|patch)$ ]]; then
+            # the lockstep scheme {engine-semver}.{binding-patch}: a
+            # relative patch bump moves the BINDING (fourth) segment.
+            # A 3-segment (semver) gem has no binding segment — a
+            # relative bump is rejected, pass an explicit version.
+            IFS=. read -r ma mi pa qu <<< "$current"
+            if [ -z "$qu" ]; then
+              echo "::error::${current} is a 3-segment version — relative '${input}' bumps need the 4-segment lockstep scheme; pass an explicit x.y.z"
+              exit 1
+            fi
+            case "$input" in
+              major) ma=$((ma + 1)); mi=0; pa=0; qu=0 ;;
+              minor) mi=$((mi + 1)); pa=0; qu=0 ;;
+              patch) qu=$((qu + 1)) ;;
+            esac
+            candidate="${ma}.${mi}.${pa}.${qu}"
+          else
+            echo "::error::next_version must be x.y.z[.w] or major/minor/patch, got '${input}'"
+            exit 1
+          fi
+          if [ "$candidate" = "$current" ]; then
+            echo "no version change: the bump is already merged — tagging + building VERSION ${current}"
+            bump="none"
+          else
+            echo "bumping VERSION ${current} -> ${candidate}"
+            bump="bump"
+          fi
+          {
+            echo "version=${candidate}"
+            echo "tag=v${candidate}"
+            echo "bump=${bump}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Commit the version bump
+        if: steps.version.outputs.bump == 'bump'
+        shell: bash
+        env:
+          VERSION_FILE: lib/yeptris/version.rb
+          NEW_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          ruby -e '
+            file, version = ARGV
+            src = File.read(file)
+            patched = src.sub(/VERSION\s*=\s*"[^"]+"/, %(VERSION = "#{version}"))
+            abort "bump did not take in #{file}" if patched == src
+            File.write(file, patched)
+          ' "$VERSION_FILE" "$NEW_VERSION"
+          # the platform-native automation identity (github-actions bot)
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$VERSION_FILE"
+          git commit -m "Bump yeptris to ${NEW_VERSION}"
+
+      - name: Land the bump on the default branch + tag
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+          NEW_VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          if [ "${{ steps.version.outputs.bump }}" = "bump" ]; then
+            if git push origin "HEAD:refs/heads/${DEFAULT_BRANCH}"; then
+              echo "bump pushed to ${DEFAULT_BRANCH}"
+            else
+              # the default branch is protected: ride a release branch +
+              # PR, wait for the required checks, merge, and build from
+              # the merge commit. With GITHUB_TOKEN the PR's
+              # pull_request checks do not fire (anti-recursion) — set
+              # secrets.RELEASE_TOKEN (contents:write PAT) so they do.
+              branch="release/v${NEW_VERSION}"
+              git push origin "HEAD:refs/heads/${branch}"
+              pr="$(gh pr create --head "$branch" --base "$DEFAULT_BRANCH" \
+                --title "Bump yeptris to ${NEW_VERSION}" \
+                --body "Automated version bump for the ${NEW_VERSION} release.")"
+              echo "release PR: ${pr}"
+              merged=""
+              for _ in $(seq 1 60); do
+                state="$(gh pr view "$pr" --json mergeStateStatus --jq .mergeStateStatus)"
+                case "$state" in
+                  CLEAN)
+                    gh pr merge "$pr" --rebase --delete-branch
+                    merged=1
+                    break
+                    ;;
+                  UNSTABLE)
+                    # required checks are green; non-required checks (e.g. the
+                    # release-dryrun matrix triggered by the version.rb bump)
+                    # may still be pending. Merge is allowed once the required
+                    # contexts have passed — try it (leptris/.github#38).
+                    if gh pr merge "$pr" --rebase --delete-branch; then
+                      merged=1
+                      break
+                    fi
+                    echo "release PR state: ${state} (merge refused) — waiting"
+                    sleep 30
+                    ;;
+                  BLOCKED | UNKNOWN | BEHIND)
+                    echo "release PR state: ${state} — waiting"
+                    sleep 30
+                    ;;
+                  *)
+                    echo "::error::release PR state ${state}"
+                    exit 1
+                    ;;
+                esac
+              done
+              if [ -z "$merged" ]; then
+                echo "::error::release PR did not become mergeable in 30 minutes (protected branch + no checks firing — pass secrets.RELEASE_TOKEN)"
+                exit 1
+              fi
+              git fetch origin "${DEFAULT_BRANCH}" --quiet
+              sha="$(git rev-parse "origin/${DEFAULT_BRANCH}")"
+            fi
+          fi
+          # idempotent tag: a half-failed run can leave the tag behind
+          # while the gems never published — re-dispatching the same
+          # version must not die on it (gem push skips pushed gems)
+          if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q .; then
+            echo "::warning::tag ${TAG} already exists — continuing (idempotent publish)"
+          else
+            git tag "${TAG}" "$sha"
+            git push origin "refs/tags/${TAG}"
+          fi
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+  # The shared org build train: plan, toolchain, build every platform
+  # cell, assemble, verify-gems and the parity + completeness gate.
+  # publish is false — the publish job below must stay in this file,
+  # because RubyGems Trusted Publishing matches the OIDC
+  # job_workflow_ref of the workflow that defines the job (a job in a
+  # called workflow claims the called workflow's file, not release.yml).
+  build:
+    needs: bump
+    if: github.event_name != 'workflow_dispatch' || inputs.publish_run_id == ''
     uses: leptris/.github/.github/workflows/native-gem-release.yml@main
     with:
       gem: yeptris
       engine_repo: leptris/yeptris
       # empty: the Rakefile's lockstep pin derives the engine tag from
-      # VERSION (0.6.126.0 -> v0.6.126), so a version bump tracks the
+      # VERSION (0.6.127.0 -> v0.6.127), so a version bump tracks the
       # engine release without editing this file
       engine_version: ''
-      next_version: ${{ inputs.next_version || '' }}
-      ref: ''
-      publish: true
-    # passes the repo's optional RELEASE_TOKEN (contents:write PAT)
+      ref: ${{ needs.bump.outputs.sha }}
+      publish: false
     secrets: inherit
+
+  # Also runs on a resume dispatch (publish_run_id): the bump + build jobs
+  # are skipped and the pkg-* artifacts are downloaded from the named run
+  # — the 0.6.127.0 run (52958797577) built and verified all 15 gems, then
+  # failed at configure-rubygems-credentials before the publish job moved
+  # into this caller (job_workflow_ref).
+  publish:
+    needs: [bump, build]
+    if: >-
+      always() && !cancelled() &&
+      (
+        (needs.bump.result == 'success' && needs.build.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.publish_run_id != '')
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.bump.outputs.sha || github.sha }}
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+
+      - uses: actions/download-artifact@v8
+        if: needs.build.result == 'success'
+        with:
+          pattern: pkg-*
+          path: pkg
+          merge-multiple: true
+
+      - name: Download the gems built in the resumed run
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_run_id != ''
+        uses: actions/download-artifact@v8
+        with:
+          run-id: ${{ inputs.publish_run_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          pattern: pkg-*
+          path: pkg
+          merge-multiple: true
+
+      - name: List the assembled gems
+        shell: bash
+        run: ls -la pkg/
+
+      - name: Resolve the release version
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="${{ needs.bump.outputs.version }}"
+          if [ -z "$v" ]; then
+            v=$(ruby -e 'm = File.read("lib/yeptris/version.rb").match(/VERSION\s*=\s*"([^"]+)"/); abort "no VERSION constant" unless m; print m[1]')
+          fi
+          echo "version=${v}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${v}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure RubyGems credentials (Trusted Publishing / OIDC)
+        uses: rubygems/configure-rubygems-credentials@v2.1.0
+
+      - name: Publish to rubygems.org (idempotent)
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s globstar nullglob
+          published=false
+          for gem in pkg/**/*.gem; do
+            [ -f "$gem" ] || continue
+            echo "Pushing ${gem}..."
+            if ! output=$(gem push -V "$gem" 2>&1); then
+              case "$output" in
+                *"Repushing of gem versions is not allowed"* | *"already pushed"* | *"is taken"*)
+                  echo "::warning::${gem} already published; skipping (idempotent)"
+                  published=true
+                  ;;
+                # a push that died mid-flight on a rubygems server error
+                # wedges that version+platform slot ("did not finish
+                # pushing") — a loud warning, not a dead train
+                *"did not finish pushing"*)
+                  echo "::warning::${gem} wedged mid-push on rubygems' side; ship it with the next patch cut"
+                  published=true
+                  ;;
+                *)
+                  echo "$output"
+                  exit 1
+                  ;;
+              esac
+            else
+              echo "$output"
+              published=true
+            fi
+          done
+          if [ "$published" != "true" ]; then
+            echo "::error::no gem was pushed"
+            exit 1
+          fi
+
+      - name: GitHub release with the gem assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release ${TAG} exists — attaching any missing assets"
+          else
+            gh release create "$TAG" --title "yeptris ${VERSION}" --generate-notes
+          fi
+          shopt -s globstar nullglob
+          for gem in pkg/**/*.gem; do
+            [ -f "$gem" ] || continue
+            gh release upload "$TAG" "$gem" --clobber || echo "::warning::asset upload skipped for ${gem}"
+          done
