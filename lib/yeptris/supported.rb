@@ -31,25 +31,27 @@ module Yeptris
     ].freeze
 
     # The minor set every platform ships unless overridden below.
-    DEFAULT_MINORS = %w[3.3 3.4 4.0 4.1].freeze
+    # 3.2 is carried so the Ruby 3.2 boards get the per-minor native
+    # bundle instead of the FFI ladder (leptris/yeptris#2013).
+    DEFAULT_MINORS = %w[3.2 3.3 3.4 4.0 4.1].freeze
 
     # Platforms whose minor set differs from DEFAULT_MINORS. Each set
-    # is the platform's shipped policy (the pre-migration release.yml
-    # matrix declared exactly these):
+    # is the platform's shipped policy:
     #
-    #   s390x-linux-gnu:  the leg shipped the 3.2 floor only
+    #   s390x-linux-gnu:  the leg ships the 3.2 floor only
     #   riscv64-linux-gnu: no official ruby image ships the variant;
     #                     the leg rides debian:trixie's distro ruby 3.3
     #   x64-mingw32:      the legacy msvcrt ABI is Ruby <= 3.0 only
-    #   x64-mingw-ucrt:   carries 4.1 since RubyInstaller-4.1.0-1 /
-    #                     setup-ruby v1.352.0 (yeptris-ruby#526)
-    #   aarch64-mingw-ucrt: 3.4/4.0/4.1 (3.3 unavailable on windows-arm;
-    #                     4.1 since #526)
+    #   x64-mingw-ucrt:   Ruby 3.2+ (RubyInstaller's ucrt ABI) through
+    #                     4.1 (4.1 since RubyInstaller-4.1.0-1 /
+    #                     setup-ruby v1.352.0, yeptris-ruby#526)
+    #   aarch64-mingw-ucrt: 3.4/4.0/4.1 (3.3 and earlier unavailable on
+    #                     windows-arm; 4.1 since #526)
     MINORS_BY_PLATFORM = {
       "s390x-linux-gnu" => %w[3.2],
       "riscv64-linux-gnu" => %w[3.3],
       "x64-mingw32" => %w[3.0],
-      "x64-mingw-ucrt" => %w[3.3 3.4 4.0 4.1],
+      "x64-mingw-ucrt" => %w[3.2 3.3 3.4 4.0 4.1],
       "aarch64-mingw-ucrt" => %w[3.4 4.0 4.1]
     }.freeze
 
@@ -64,12 +66,13 @@ module Yeptris
     #
     #   x86_64-linux-gnu: engine 2.14, per-minor bundles 2.17 — the
     #     engine's pthread references are .symver-pinned to GLIBC_2.2.5
-    #     (batch.c), so even the bookworm-built 4.0/4.1 bundles stay at
-    #     2.17; the gate is the repo's documented 2.17 ceiling.
+    #     (batch.c), so the bullseye-built engine and the bookworm-built
+    #     4.0/4.1 bundles stay at 2.14/2.17; the gate is the repo's
+    #     documented 2.17 ceiling (tighter than bullseye's 31).
     #   aarch64-linux-gnu: engine 2.17 (the port's baseline; pthread
     #     pinned to 2.17), bundles 2.17.
     #   arm-linux-gnu: bullseye-built (the "bullseye bookworm" family:
-    #     3.3/3.4 bullseye = glibc 2.31, 4.0/4.1 bookworm = 2.36; the
+    #     3.2/3.3/3.4 bullseye = glibc 2.31, 4.0/4.1 bookworm = 2.36; the
     #     engine compiles once in the first-minor bullseye container and
     #     arm has no pthread .symver pin, so the 0.6.126.0 gem's
     #     bookworm-built engine bound pthread_*@GLIBC_2.34 and LoadErrors
