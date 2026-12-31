@@ -12,14 +12,40 @@
 # <minor>); this spec proves the leptris-first load order activates
 # yeptris's own bundle in a FRESH process.
 #
-# Only meaningful where a leptris gem is installed for this Ruby and a
-# dev-built bundle sits at lib/yeptris/yeptris_native_<minor>.<dlext>
-# (the CI legs and dev checkouts build it; a bare checkout skips).
+# serialbench 2026-12-31 (the second layer of the same class): the
+# gem-namespaced stub fixed the require-time lookup, but its body was
+# still an exported `Init_native` called through the PLT — under
+# RTLD_GLOBAL leptris's already-loaded Init_native satisfied the call,
+# so Yeptris::Native stayed undefined on glibc for every Linux env of
+# the fold. The hermetic example below reproduces it WITHOUT the
+# leptris gem installed (the reason the leptris-gem example skips on
+# CI lanes): a synthetic ELF library exporting `Init_native` is
+# dlopen'ed RTLD_GLOBAL in a fresh child before `require "yeptris"`.
+#
+# Only meaningful where a dev-built bundle sits at lib/yeptris/
+# yeptris_native_<minor>.<dlext> (the CI legs and dev checkouts build
+# it; a bare checkout skips).
 require "rbconfig"
 require "open3"
 require "rubygems"
+require "shellwords"
+require "tmpdir"
 
 RSpec.describe "leptris co-load (the RTLD_GLOBAL Init collision)" do
+  def dev_bundle
+    repo_lib = File.expand_path("../lib", __dir__)
+    minor = RUBY_VERSION[/\A\d+\.\d+/].tr(".", "_")
+    File.join(repo_lib, "yeptris",
+              "yeptris_native_#{minor}.#{RbConfig::CONFIG['DLEXT']}")
+  end
+
+  # the ffi gem's lib dir: the child runs bundler-free, so it needs the
+  # parent process's load path entry for `require "ffi"` explicitly
+  def ffi_lib_dir
+    feature = $LOADED_FEATURES.find { |f| f.end_with?("/lib/ffi.rb") }
+    feature && File.dirname(feature)
+  end
+
   # Bundler narrows Gem::Specification to the Gemfile (leptris is not a
   # dependency of this gem), so an INSTALLED leptris is invisible to
   # find_by_name under `bundle exec rspec` — probe the gem dirs too,
@@ -55,9 +81,7 @@ RSpec.describe "leptris co-load (the RTLD_GLOBAL Init collision)" do
     skip "no leptris gem installed for this Ruby — the co-load condition is absent" unless leptris_installed?
 
     repo_lib = File.expand_path("../lib", __dir__)
-    minor = RUBY_VERSION[/\A\d+\.\d+/].tr(".", "_")
-    bundle = File.join(repo_lib, "yeptris",
-                       "yeptris_native_#{minor}.#{RbConfig::CONFIG['DLEXT']}")
+    bundle = dev_bundle
     skip "no dev-built native bundle at #{bundle} — build ext/yeptris_native first" unless File.file?(bundle)
 
     # the repo lib FIRST; leptris resolves from the installed gem
@@ -70,5 +94,41 @@ RSpec.describe "leptris co-load (the RTLD_GLOBAL Init collision)" do
                                  "leptris-first co-load left Yeptris::Native undefined " \
                                  "(stdout=#{out.inspect} stderr=#{err.inspect})"
     expect(err).not_to match(/Error|undefined/)
+  end
+
+  # serialbench 2026-12-31: no leptris gem needed. A synthetic ELF
+  # library exporting `Init_native` plays leptris's role (its bundle
+  # exports the same symbol) — dlopen'ed RTLD_GLOBAL first, it used to
+  # satisfy the bundle's PLT call to the exported Init_native body and
+  # silence the init. The fixed bundle's static body has no PLT hop.
+  it "activates Yeptris::Native when another RTLD_GLOBAL library exports Init_native" do
+    skip "the RTLD_GLOBAL Init_native preemption is the Linux ELF class" unless RUBY_PLATFORM =~ /linux/
+
+    repo_lib = File.expand_path("../lib", __dir__)
+    bundle = dev_bundle
+    skip "no dev-built native bundle at #{bundle} — build ext/yeptris_native first" unless File.file?(bundle)
+
+    cc = Shellwords.split(RbConfig::CONFIG["CC"].to_s)
+    skip "no C compiler to build the synthetic Init_native library" if cc.empty? ||
+                                                                     !system(*cc, "--version", out: File::NULL, err: File::NULL)
+
+    Dir.mktmpdir("yeptris-co-load") do |dir|
+      c_file = File.join(dir, "fake_init.c")
+      so_file = File.join(dir, "libfake_init.so")
+      File.write(c_file, "void Init_native(void) {}\n")
+      ok = system(*cc, "-shared", "-fPIC", "-o", so_file, c_file)
+      skip "the synthetic Init_native library did not compile" unless ok
+
+      argv = [RbConfig.ruby, "-rfiddle"]
+      argv += ["-I", repo_lib]
+      argv += ["-I", ffi_lib_dir] if ffi_lib_dir
+      argv += ["-e", 'Fiddle::Handle.new(ARGV[0], Fiddle::RTLD_GLOBAL | Fiddle::RTLD_LAZY); ' \
+                     'require "yeptris"; exit(defined?(::Yeptris::Native) ? 0 : 1)', so_file]
+      out, err, status = Open3.capture3(child_env, *argv)
+      expect(status.exitstatus).to eq(0),
+                                   "a preloaded RTLD_GLOBAL Init_native preempted the yeptris init " \
+                                   "(stdout=#{out.inspect} stderr=#{err.inspect})"
+      expect(err).not_to match(/Error|undefined/)
+    end
   end
 end

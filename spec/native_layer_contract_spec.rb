@@ -243,7 +243,7 @@ RSpec.describe "the native-layer contract" do
     it "exports Init_yeptris_native_<minor> for every SUPPORTED_MINORS member" do
       supported_minors.each do |m|
         m_us = m.tr(".", "_")
-        expect(ext_src).to include("void Init_yeptris_native_#{m_us}(void) { Init_native(); }")
+        expect(ext_src).to include("void Init_yeptris_native_#{m_us}(void) { yeptris_native_init(); }")
       end
     end
 
@@ -254,11 +254,24 @@ RSpec.describe "the native-layer contract" do
       expect(ext_src).not_to match(/Init_native_[0-9]/)
     end
 
+    it "keeps the init body file-local so no gem's Init_native can preempt it" do
+      # serialbench 2026-12-31 (0.6.121-0.126 Linux FFI-ladder class):
+      # the gem-namespaced stub fixed the require-time symbol lookup,
+      # but the body was an exported `Init_native` called through the
+      # PLT — under RTLD_GLOBAL the first-loaded gem exporting
+      # Init_native (leptris, booted before yeptris) satisfied the call
+      # and Yeptris::Native stayed undefined on glibc. A static body is
+      # called directly, is not preemptible, and is not exported.
+      expect(ext_src).to match(/^static void yeptris_native_init\(void\) \{$/)
+      expect(ext_src).not_to match(/RUBY_FUNC_EXPORTED\s+void\s+Init_native\b/)
+      expect(ext_src).not_to include("{ Init_native(); }")
+    end
+
     it "exports the windows mingw 3.0 leg's Init_yeptris_native_3_0" do
       # mkmf generates the leg's .def from the target name; an export
       # the object does not define is an ld error ("cannot export
       # Init_yeptris_native_3_0: symbol not defined")
-      expect(ext_src).to include("void Init_yeptris_native_3_0(void) { Init_native(); }")
+      expect(ext_src).to include("void Init_yeptris_native_3_0(void) { yeptris_native_init(); }")
     end
   end
 
