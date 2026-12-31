@@ -1,186 +1,36 @@
-name: published-gem smoke
-
-# Installs the PUBLISHED gem from rubygems (not the checkout) on every
-# released platform/Ruby combination and round-trips load + the psych
-# drop-in + JSON. Guards the packaging (per-minor natives, vendored
-# DLLs, the darwin stamp) against regressions on the artifact users
-# actually install — the guard #318 needed (the teptris-ruby template).
+# The post-publish smoke (leptris/.github issue #1): installs the
+# PUBLISHED gem from rubygems.org on every platform/minor the SSOT
+# (lib/yeptris/supported.rb) declares — host runners for darwin/mingw,
+# containers (qemu where emulated) for linux — and round-trips it with
+# scripts/gem_smoke.rb (whose native-activation gate fails a platform
+# gem whose per-minor bundle did not ride — yeptris-ruby#514).
+#
+# A reusable workflow cannot be triggered by workflow_run, so this
+# caller owns the trigger; `workflows: [release]` matches the release
+# caller's `name:`.
+name: gem-smoke
 
 on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
   workflow_dispatch:
     inputs:
       version:
-        description: "gem version (default: latest)"
+        description: 'Published version to smoke (default: latest on rubygems.org)'
+        type: string
         required: false
-        default: ""
+        default: ''
 
 permissions:
   contents: read
 
 jobs:
-  install-smoke:
-    name: ${{ matrix.os }}${{ matrix.ruby && format(' ruby {0}', matrix.ruby) || '' }}${{ matrix.image && format(' ({0})', matrix.image) || '' }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-24.04-arm }
-          - { os: ubuntu-24.04-arm,   ruby: "4.1" }
-          - { os: ubuntu-latest,      ruby: "3.0" }
-          - { os: ubuntu-latest,      ruby: "3.4" }
-          - { os: ubuntu-latest,      ruby: "4.1" }
-          # teptris-ruby#244: the arm-linux-gnueabihf platform gem must
-          # LOAD on bullseye (glibc 2.31) — teptris-ruby's gem-smoke
-          # runs ruby 3.3/3.4 in ruby:3.x-bullseye. A bookworm-built
-          # engine binds pthread_*@GLIBC_2.34 and LoadErrors at require
-          # on every pre-2.34 host. The cell installs the PUBLISHED
-          # gem inside the bullseye container (QEMU arm/v7) and runs
-          # both smoke batteries — the artifact battery hard-gates the
-          # native materializer, so an FFI-ladder fallback fails here.
-          - { os: ubuntu-latest,      ruby: "3.3", image: "ruby:3.3-bullseye", qplatform: "linux/arm/v7", gem_platform: "arm-linux-gnueabihf" }
-          - { os: ubuntu-latest,      ruby: "3.4", image: "ruby:3.4-bullseye", qplatform: "linux/arm/v7", gem_platform: "arm-linux-gnueabihf" }
-          - { os: macos-15 }
-          - { os: macos-15-intel }
-          - { os: macos-15,           ruby: "4.1" }
-          - { os: macos-26 }
-          - { os: windows-latest,     platform: x64-mingw-ucrt,     ruby: "3.1" }
-          - { os: windows-latest,     platform: x64-mingw-ucrt,     ruby: "3.2" }
-          - { os: windows-latest,     platform: x64-mingw-ucrt,     ruby: "3.3" }
-          - { os: windows-latest,     platform: x64-mingw-ucrt,     ruby: "3.4" }
-          - { os: windows-latest,     platform: x64-mingw-ucrt,     ruby: "4.0" }
-          # Ruby 4.1 on Windows: RubyInstaller-4.1.0-1 + setup-ruby
-          # v1.352.0 (yeptris-ruby#526) — the ucrt gems carry
-          # yeptris_native_4_1.so, and the artifact battery's
-          # abort-unless-native check (YEPTRIS_REQUIRE_NATIVE=1)
-          # proves the 4.1 leg actually loads it.
-          - { os: windows-latest,     platform: x64-mingw-ucrt,     ruby: "4.1" }
-          - { os: windows-latest,     platform: x64-mingw32,        ruby: "3.0" }
-          - { os: windows-11-arm,     platform: aarch64-mingw-ucrt, ruby: "3.4" }
-          - { os: windows-11-arm,     platform: aarch64-mingw-ucrt, ruby: "4.0" }
-          - { os: windows-11-arm,     platform: aarch64-mingw-ucrt, ruby: "4.1" }
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: ruby/setup-ruby@v1
-        if: ${{ !matrix.image }}
-        with:
-          ruby-version: ${{ matrix.ruby || '3.4' }}
-
-      - name: Install the published gem and round-trip
-        if: ${{ !matrix.image }}
-        shell: bash
-        run: |
-          V="${{ inputs.version }}"
-          PLAT="${{ matrix.platform && format('--platform {0}', matrix.platform) || '' }}"
-          WANT_PLAT="${PLAT#--platform }"
-          GEMHOME=$(gem env home 2>/dev/null || gem env gemdir)
-          for attempt in 1 2 3 4 5; do
-            if [ -n "$V" ]; then
-              gem install yeptris --version "$V" $PLAT
-            else
-              gem install yeptris $PLAT
-            fi
-            # a platform leg MUST resolve the platform gem: a
-            # just-pushed platform file can lag the resolver index
-            # (rubygems falls back to the pure gem silently). The
-            # check is the filesystem — the platform gem's unpack dir
-            # carries the platform suffix; a spec-API probe here was
-            # flaky on windows ruby
-            if [ -z "$WANT_PLAT" ]; then
-              break
-            fi
-            if ls -d "$GEMHOME"/gems/yeptris-*-"$WANT_PLAT" >/dev/null 2>&1; then
-              echo "resolved the $WANT_PLAT platform gem"
-              break
-            fi
-            echo "attempt $attempt: the $WANT_PLAT gem dir is absent — index may lag"
-            gem uninstall yeptris --all --executables --force >/dev/null 2>&1 || true
-            sleep 60
-          done
-          # an exhausted retry loop leaves the last uninstall in
-          # place — the smoke needs a gem regardless
-          if ! ls -d "$GEMHOME"/gems/yeptris-* >/dev/null 2>&1; then
-            LATEST=$(curl -s https://rubygems.org/api/v1/versions/yeptris/latest.json | sed 's/.*"version":"\([^"]*\)".*/\1/')
-            gem install yeptris --version "${V:-$LATEST}" $PLAT
-          fi
-          # Ruby 3.0's RubyGems (3.2) can mis-resolve --platform and
-          # pull the musl gem onto a glibc host; verify and correct
-          # via the explicit gem file (newer RubyGems legs are exact)
-          if gem list -d yeptris 2>/dev/null | grep -q "x86_64-linux-musl" && [ "$(uname -s)" = "Linux" ] && ! ldd --version 2>&1 | grep -qi musl; then
-            echo "old RubyGems pulled the musl gem on glibc — reinstalling the exact platform"
-            gem uninstall yeptris --all --executables --force >/dev/null 2>&1 || true
-            V2="${V:-$(curl -s https://rubygems.org/api/v1/versions/yeptris/latest.json | sed 's/.*"version":"\([^"]*\)".*/\1/')}"
-            [ -n "$V2" ] || { echo "cannot resolve the latest version to reinstall"; exit 1; }
-            # gnu platform tags carry -linux-gnu since 0.6.119.1 (the
-            # musl-resolution fix); older releases used the bare name
-            curl -fsSL "https://rubygems.org/downloads/yeptris-$V2-x86_64-linux-gnu.gem" -o /tmp/yeptris-plat.gem || \
-              curl -fsSL "https://rubygems.org/downloads/yeptris-$V2-x86_64-linux.gem" -o /tmp/yeptris-plat.gem
-            gem install /tmp/yeptris-plat.gem
-          fi
-          ruby scripts/gem_smoke.rb
-
-      # yeptris-ruby#528: gem_smoke.rb is the round-trip battery and
-      # asserts NO native load — the platform gems shipped a bundle for
-      # months that could only LoadError (lib/libyeptris.dll against
-      # import yeptris.dll on the ucrt legs) with every lane green. The
-      # artifact battery (scripts/gem-smoke.rb) carries the hard gate:
-      # the shipped engine must match the bundles' import name, and
-      # Yeptris::Native must be defined from the installed gem.
-      # yeptris-ruby#514: the gate runs on EVERY hosted cell (linux,
-      # macOS, windows), not only the windows platform rows — the
-      # serialbench ubuntu lane's 0.06-0.15x rows were the FFI ladder
-      # because the native bundle did not activate, and nothing here
-      # asserted it did. The container cells run the same battery
-      # inside the bullseye container below.
-      - name: The artifact battery (native materializer gate, #528)
-        if: ${{ !matrix.image }}
-        shell: bash
-        env:
-          # yeptris-ruby#526: the Ruby 4.1 rows demand the per-minor
-          # native bundle loaded — abort-unless-native, not just a
-          # round-trip on the FFI ladder.
-          YEPTRIS_REQUIRE_NATIVE: ${{ matrix.ruby == '4.1' && '1' || '0' }}
-        run: ruby scripts/gem-smoke.rb "$(ruby -ryeptris -e 'print Yeptris::VERSION')"
-
-      # teptris-ruby#244: the arm-linux-gnu bullseye cells. The
-      # published gem installs and runs INSIDE ruby:<minor>-bullseye
-      # (glibc 2.31) under QEMU — the same environment teptris-ruby's
-      # gem-smoke uses, so a bookworm re-bind (pthread_*@GLIBC_2.34)
-      # fails here by name before any consumer sees it.
-      - uses: docker/setup-qemu-action@v3
-        if: matrix.image
-
-      - name: Install the published gem and round-trip (bullseye container, #244)
-        if: matrix.image
-        shell: bash
-        run: |
-          docker run --rm --platform "${{ matrix.qplatform }}" \
-            -v "$PWD:/work" -w /work \
-            -e V="${{ inputs.version }}" \
-            -e WANT_PLAT="${{ matrix.gem_platform }}" \
-            "${{ matrix.image }}" sh -c '
-            set -eux
-            gem install ffi --no-document
-            GEMHOME=$(gem env home)
-            for attempt in 1 2 3 4 5; do
-              if [ -n "$V" ]; then
-                gem install yeptris --version "$V" --platform "$WANT_PLAT"
-              else
-                gem install yeptris --platform "$WANT_PLAT"
-              fi
-              if ls -d "$GEMHOME"/gems/yeptris-*-"$WANT_PLAT" >/dev/null 2>&1; then
-                echo "resolved the $WANT_PLAT platform gem"
-                break
-              fi
-              echo "attempt $attempt: the $WANT_PLAT gem dir is absent — index may lag"
-              gem uninstall yeptris --all --executables --force >/dev/null 2>&1 || true
-              sleep 60
-            done
-            ls -d "$GEMHOME"/gems/yeptris-*-"$WANT_PLAT" >/dev/null 2>&1
-            # the artifact battery (#528, #244): the shipped engine and
-            # the per-minor bundle must both LOAD on this glibc — a
-            # silent fall to the FFI ladder fails the cell
-            ruby scripts/gem-smoke.rb "$(ruby -ryeptris -e "print Yeptris::VERSION")"
-            ruby scripts/gem_smoke.rb
-          '
+  smoke:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    uses: leptris/.github/.github/workflows/native-gem-smoke.yml@main
+    with:
+      gem: yeptris
+      version: ${{ inputs.version || '' }}
+      ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+    secrets: inherit

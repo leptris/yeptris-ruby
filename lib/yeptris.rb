@@ -1,9 +1,11 @@
 # frozen_string_literal: true
 
 module Yeptris
-  # The gem's version lives in the parent namespace's file — the last
-  # internal require (yeptris/version) retired with it.
-  VERSION = "0.6.126.1".freeze
+  # The gem's version lives in its own file (lib/yeptris/version.rb) —
+  # the canonical home the org release workflow's bump job edits. It
+  # loads lazily through the autoload entry (the internal-require law:
+  # the parent namespace's file owns the autoload entries).
+  autoload :VERSION, "yeptris/version"
 
   # Informational notices are OPT-IN (yeptris-ruby#217): consumers
   # embed yeptris inside CLIs that assert clean stderr, and a
@@ -140,6 +142,7 @@ module Yeptris
   autoload :Events, "yeptris/events"
   autoload :Typed, "yeptris/typed"
   autoload :NativeLayout, "yeptris/native_layout"
+  autoload :Supported, "yeptris/supported"
 end
 
 # NOTE (the #318 poisoned-process class): the Psych error-name aliases

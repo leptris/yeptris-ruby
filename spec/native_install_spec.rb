@@ -28,6 +28,9 @@ RSpec.describe "the native materializer's install lane" do
       FileUtils.cp(File.join(repo, "yeptris.gemspec"), dir)
       FileUtils.mkdir_p(File.join(dir, "lib", "yeptris"))
       FileUtils.cp(File.join(repo, "lib", "yeptris.rb"), File.join(dir, "lib", "yeptris.rb"))
+      # the gemspec reads VERSION from lib/yeptris/version.rb
+      FileUtils.cp(File.join(repo, "lib", "yeptris", "version.rb"),
+                   File.join(dir, "lib", "yeptris", "version.rb"))
       FileUtils.touch(File.join(dir, ".yeptris-platform-gem"))
       spec = Gem::Specification.load(File.join(dir, "yeptris.gemspec"))
       expect(spec.extensions).to eq([])

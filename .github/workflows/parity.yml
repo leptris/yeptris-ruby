@@ -1,0 +1,26 @@
+# The engine-surface parity caller (leptris/.github issue #10;
+# docs/binding-surface-parity.md section 4): compares this binding's
+# low-level engine declarations (lib/yeptris/ffi.rb) against the engine
+# headers at the repo's engine pin (v0.6.126, the lockstep tag of VERSION
+# 0.6.126.0). report_only: true is the coverage report landing — flip to
+# false once a baseline JSON is recorded.
+name: binding-surface-parity
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    permissions:
+      contents: read
+    uses: leptris/.github/.github/workflows/binding-surface-parity.yml@main
+    with:
+      binding: yeptris-ruby
+      engine_ref: v0.6.126
+      report_only: true

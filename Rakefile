@@ -1,8 +1,15 @@
 # frozen_string_literal: true
 
-require "rspec/core/rake_task"
-
-RSpec::Core::RakeTask.new(:spec)
+# rspec is a development dependency: the shared release workflow runs
+# `rake native:ext` / `rake compile` WITHOUT Bundler on host cells (and
+# `BUNDLE_GEMFILE=/dev/null` on a minor whose Bundler cannot resolve the
+# lock), so the Rakefile must load with default gems only — guard it.
+begin
+  require "rspec/core/rake_task"
+  RSpec::Core::RakeTask.new(:spec)
+rescue LoadError
+  # no rspec on this ruby: the release tasks (rakelib/native.rake) still load
+end
 
 def platform_tag
   @platform_tag ||= case RUBY_PLATFORM
