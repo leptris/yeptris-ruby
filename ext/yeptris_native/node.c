@@ -107,6 +107,7 @@ static VALUE c_parse_error; /* Yeptris::ParseError */
 static VALUE m_ffi;         /* Yeptris::FFI (the ONE last_error_message) */
 static VALUE c_ffi_pointer; /* FFI::Pointer (the lazy #c_ptr mint) */
 static rb_encoding* utf8_enc;
+static int nn_globals_registered = 0;
 
 static ID id_document;     /* "@document" */
 static ID id_freed_ivar;   /* "@freed" */
@@ -623,7 +624,30 @@ static VALUE native_init_node(VALUE self, VALUE klass) {
     return c_native_node;
 }
 
+/* Register the cached class/module VALUE addresses at Init (main
+ * Ractor, before any Ractor runs): they are reachable from constants,
+ * so a compacting GC (GC.compact / GC.auto_compact) moves them and
+ * rewrites the constants — an unregistered C copy would go stale and
+ * answer with whatever object now occupies the old slot (yeptris-ruby
+ * #544: a String reached TypedData_Make_Struct's klass argument as
+ * "wrong argument type String (expected Class)" after GC.compact).
+ * Registered addresses are marked with rb_gc_mark_maybe (pinned), so
+ * the copies stay valid. The sym_* values are static symbols
+ * (immediates) and never move. */
+void yep_rb_init_node_globals(void) {
+    if (!nn_globals_registered) {
+        rb_gc_register_address(&c_native_node);
+        rb_gc_register_address(&c_node_error);
+        rb_gc_register_address(&c_freed_error);
+        rb_gc_register_address(&c_parse_error);
+        rb_gc_register_address(&m_ffi);
+        rb_gc_register_address(&c_ffi_pointer);
+        nn_globals_registered = 1;
+    }
+}
+
 void yep_rb_init_node(VALUE m_native) {
+    yep_rb_init_node_globals();
     rb_define_singleton_method(m_native, "init_native_node", native_init_node, 1);
     /* The capability const (the #336 co-init law): the method alone
      * proves nothing when another gem's copy of this ext defined

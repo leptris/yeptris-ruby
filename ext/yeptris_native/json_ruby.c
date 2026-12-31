@@ -736,15 +736,17 @@ static VALUE yep_gc_minor_opts = Qnil; /* frozen {full_mark: false, immediate_sw
  * supported minor carries (rb_funcallkw is not in 3.x's public headers). */
 /* Built once, at Init (the main thread, before any Ractor can run a
  * window): a C global is invisible to the collector, so the hash is
- * registered — or it is collected under this pointer and the next window
- * hands the collector's garbage to GC.start as its keywords. */
+ * held through a REGISTERED ADDRESS — the collector marks and pins it
+ * (rb_gc_register_mark_object would only park it in the VM's mark
+ * array, which is itself movable: under GC.compact the hash moves and
+ * this C copy goes stale). */
 void yep_rb_init_json(void) {
     if (yep_gc_minor_opts == Qnil) {
         VALUE opts = rb_hash_new();
         rb_hash_aset(opts, ID2SYM(rb_intern("full_mark")), Qfalse);
         rb_hash_aset(opts, ID2SYM(rb_intern("immediate_sweep")), Qtrue);
         rb_obj_freeze(opts);
-        rb_gc_register_mark_object(opts);
+        rb_gc_register_address(&yep_gc_minor_opts);
         yep_gc_minor_opts = opts;
     }
 }
@@ -777,8 +779,24 @@ int yep_rb_gc_compacting(void) {
  * the FIRST entrant disables GC (paused_on remembers whether GC was on,
  * so a caller that had disabled GC itself keeps it disabled), later
  * entrants ride the open window, and the LAST leaver re-enables only
- * when the opener paused it. Only the window transitions take the
- * spinlock — parses still run in parallel. */
+ * when the opener paused it.
+ *
+ * The spinlock guards ONLY the window's state transitions (the active
+ * counter, paused_on, open). It is never held across rb_gc_disable(),
+ * because rb_gc_disable() finishes any pending incremental marking or
+ * lazy sweep through gc_rest(): that call runs arbitrary object dfree
+ * callbacks, takes Ruby's VM lock, and (when incremental marking is
+ * pending) enters a Ractor barrier that waits for every other Ractor to
+ * reach a checkpoint. A Ractor waiting on this spinlock never reaches
+ * one, and a dfree that re-enters a Yeptris native face would wait on
+ * the same lock from the same thread — either way the process hangs
+ * (yeptris-ruby#544). The opener therefore disables the GC outside the
+ * lock and publishes `open` afterwards; an entrant that joins the
+ * window before the opener's rb_gc_disable() has returned sees
+ * `open == 0` and runs the GC-live lane instead of assuming the pause
+ * (yep_rb_gc_window_open). rb_gc_enable() is a single flag store that
+ * runs no GC work, so the last leaver keeps it under the lock: a new
+ * window cannot open between the re-enable and the state reset. */
 #if defined(_MSC_VER)
 #include <intrin.h>
 typedef long yep_gc_lock_t;
@@ -793,25 +811,46 @@ static void yep_gc_unlock(yep_gc_lock_t* l) { __sync_lock_release(l); }
 static yep_gc_lock_t yep_gc_win_lock = 0;
 static int yep_gc_win_active = 0;
 static int yep_gc_win_paused_on = 0;
+static int yep_gc_win_open = 0;
 
-/* Returns 1 when this call opened the window (paused the GC). */
+/* Returns 1 when this call opened the window (paused the GC). On
+ * return 1 the GC is already disabled and `open` is published. */
 int yep_rb_gc_pause_enter(void) {
     int owner;
     yep_gc_lock(&yep_gc_win_lock);
     owner = (yep_gc_win_active == 0);
-    if (owner) {
-        yep_gc_win_paused_on = (rb_gc_disable() == Qfalse);
-    }
     yep_gc_win_active++;
     yep_gc_unlock(&yep_gc_win_lock);
+    if (owner) {
+        int paused_on = (rb_gc_disable() == Qfalse);
+        yep_gc_lock(&yep_gc_win_lock);
+        yep_gc_win_paused_on = paused_on;
+        yep_gc_win_open = 1;
+        yep_gc_unlock(&yep_gc_win_lock);
+    }
     return owner;
+}
+
+/* 1 while the window's opener has the GC disabled (the open window
+ * every joiner rides); 0 when no window is open or its opener is still
+ * inside rb_gc_disable(). A joiner that reads 0 must take the GC-live
+ * lane for its parse. */
+int yep_rb_gc_window_open(void) {
+    int open;
+    yep_gc_lock(&yep_gc_win_lock);
+    open = yep_gc_win_open;
+    yep_gc_unlock(&yep_gc_win_lock);
+    return open;
 }
 
 void yep_rb_gc_pause_leave(void) {
     yep_gc_lock(&yep_gc_win_lock);
-    if (--yep_gc_win_active == 0 && yep_gc_win_paused_on) {
-        yep_gc_win_paused_on = 0;
-        rb_gc_enable();
+    if (--yep_gc_win_active == 0) {
+        yep_gc_win_open = 0;
+        if (yep_gc_win_paused_on) {
+            yep_gc_win_paused_on = 0;
+            rb_gc_enable(); /* flag store only: no GC work, safe under the lock */
+        }
     }
     yep_gc_unlock(&yep_gc_win_lock);
 }
@@ -889,16 +928,31 @@ VALUE yep_rb_parse_json(VALUE input, int strict_dup) {
     memset(j.kc.used, 0, sizeof(j.kc.used));
 
     int adaptive = (yep_gc_mode == YEP_GC_ADAPTIVE);
-    int paused = adaptive || (yep_gc_mode != YEP_GC_NONE);
+    int in_window = adaptive || (yep_gc_mode != YEP_GC_NONE);
+    if (in_window) {
+        j.gc_owner = yep_rb_gc_pause_enter();
+        j.gc_paused = 1; /* this call joined the window: it must leave it */
+    }
+    if (adaptive && j.gc_owner && yep_gc_debt >= YEP_GC_ADAPTIVE_MIN) {
+        /* nothing of this parse exists yet: the earlier windows' trees are
+         * garbage or retained, whichever the caller made of them. Runs
+         * BEFORE j.p is read: GC.start can decide it needs a major GC, and
+         * with GC.auto_compact that compaction moves the source string. */
+        yep_gc_debt = 0;
+        yep_gc_minor();
+    }
     /* The parse holds j.p across unbounded allocations. While the window
      * is paused no collection can run, so nothing can move or free the
      * source and the cursor reads the caller's bytes directly. With the
-     * GC live (`none`) a compaction moving the source string would
-     * dangle every j->p read after the move (yeptris-ruby#279's
-     * heap-layout-dependent SIGSEGV class), so that window runs on a
-     * private copy unless compaction is off (it is, by default): one
-     * memcpy of the input, then no Ruby object backs the cursor. The
-     * source pointer is read here, after every call that can collect. */
+     * GC live (`none`, or a joiner that arrived before the window's
+     * opener finished disabling the GC: yep_rb_gc_window_open() == 0) a
+     * compaction moving the source string would dangle every j->p read
+     * after the move (yeptris-ruby#279's heap-layout-dependent SIGSEGV
+     * class), so that lane runs on a private copy unless compaction is
+     * off (it is, by default): one memcpy of the input, then no Ruby
+     * object backs the cursor. The source pointer is read here, after
+     * every call that can collect. */
+    int paused = in_window && yep_rb_gc_window_open();
     size_t len = (size_t)RSTRING_LEN(input);
     j.len = len;
     if (!paused) {
@@ -910,6 +964,10 @@ VALUE yep_rb_parse_json(VALUE input, int strict_dup) {
         } else {
             j.own = malloc(len ? len : 1);
             if (j.own == NULL) {
+                if (j.gc_paused) { /* leave the window before raising */
+                    j.gc_paused = 0;
+                    yep_rb_gc_pause_leave();
+                }
                 rb_raise(rb_eNoMemError, "yeptris native json");
             }
             memcpy(j.own, RSTRING_PTR(input), len);
@@ -918,17 +976,7 @@ VALUE yep_rb_parse_json(VALUE input, int strict_dup) {
     } else {
         j.p = RSTRING_PTR(input);
     }
-    if (paused) {
-        j.gc_owner = yep_rb_gc_pause_enter();
-        j.gc_paused = 1;
-    }
-    if (adaptive && j.gc_owner && yep_gc_debt >= YEP_GC_ADAPTIVE_MIN) {
-        /* nothing of this parse exists yet: the earlier windows' trees are
-         * garbage or retained, whichever the caller made of them */
-        yep_gc_debt = 0;
-        yep_gc_minor();
-    }
-    if (!paused && j.own == NULL) {
+    if (!j.gc_paused && j.own == NULL) {
         /* nothing to release: the GC was never paused, the copy is on
          * this frame, and the spill's buffer is its TypedData object's
          * to free — an ensure frame here was a fortieth of the 142-byte
