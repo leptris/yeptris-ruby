@@ -127,8 +127,14 @@ jobs:
       # artifact battery (scripts/gem-smoke.rb) carries the hard gate:
       # the shipped engine must match the bundles' import name, and
       # Yeptris::Native must be defined from the installed gem.
+      # yeptris-ruby#514: the gate runs on EVERY hosted cell (linux,
+      # macOS, windows), not only the windows platform rows — the
+      # serialbench ubuntu lane's 0.06-0.15x rows were the FFI ladder
+      # because the native bundle did not activate, and nothing here
+      # asserted it did. The container cells run the same battery
+      # inside the bullseye container below.
       - name: The artifact battery (native materializer gate, #528)
-        if: matrix.platform && !matrix.image
+        if: ${{ !matrix.image }}
         shell: bash
         env:
           # yeptris-ruby#526: the Ruby 4.1 rows demand the per-minor
