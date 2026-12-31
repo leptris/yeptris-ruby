@@ -202,12 +202,19 @@ typedef struct {
 static JR_INLINE void jr_ws(jr* j) {
     const char* p = j->p;
     size_t i = j->i, len = j->len;
+    /* one compare for the common case: any byte above 0x20 is not
+     * whitespace (',' '}' ']' ':' '"' all land here); a control byte
+     * outside the four whitespace stays for the grammar to reject */
     while (i < len) {
         unsigned char c = (unsigned char)p[i];
-        if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+        if (c > ' ') {
             break;
         }
-        i++;
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            i++;
+            continue;
+        }
+        break;
     }
     j->i = i;
 }
@@ -255,7 +262,10 @@ static JR_NOINLINE void jr_grow(jr* j) {
 
 /* The clean-string fast path: no backslash, no C0, closed inside the
  * document. Returns 1 with *close at the closing quote; 0 hands the
- * string to the engine kernel unchanged (the cursor has not moved). */
+ * string to the engine kernel unchanged (the cursor has not moved).
+ * 16 bytes per step for long strings, then the 8- and 4-byte SWAR
+ * lanes, so a key or value shorter than 16 bytes is one or two masked
+ * loads instead of a word step plus a byte tail. */
 static JR_INLINE int jr_scan_string(const char* p, size_t len, size_t open, size_t* close) {
     size_t i = open + 1;
     for (;;) {
@@ -265,9 +275,32 @@ static JR_INLINE int jr_scan_string(const char* p, size_t len, size_t open, size
             uint64_t m = YEP_STR_MASK(w);
             if (m == 0) {
                 i += 8;
+                /* two clean words mean a long token: skip 16 bytes a
+                 * step until a flagged word appears (the short keys and
+                 * values never reach here) */
+                if (i - (open + 1) >= 16) {
+                    while (len - i >= 16) {
+                        uint64_t a, b;
+                        memcpy(&a, p + i, 8);
+                        memcpy(&b, p + i + 8, 8);
+                        if ((YEP_STR_MASK(a) | YEP_STR_MASK(b)) != 0) {
+                            break;
+                        }
+                        i += 16;
+                    }
+                }
                 continue;
             }
-            i += YEP_LANE(m);
+            i += (long)YEP_LANE(m);
+        } else if (len - i >= 4) {
+            uint32_t w;
+            memcpy(&w, p + i, 4);
+            uint32_t m = YEP_STR_MASK32(w);
+            if (m == 0) {
+                i += 4;
+                continue;
+            }
+            i += YEP_LANE32(m);
         }
         if (i >= len) {
             return 0; /* unterminated */

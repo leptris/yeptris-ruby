@@ -192,12 +192,24 @@ static void cd_put_float_at(uint8_t* out, size_t* pos, double d, uint8_t width) 
 /* The diagnostic round-trip ledger: decode renders undefined and
  * simple(N) as text, so the encoder recognizes those words back — with
  * the >9-byte gate that leaves single-digit simple(N) as text. Returns
- * the simple value, or -1 when the text is not a reserved word. */
-static int cd_simple_of(const char* p, size_t len) {
-    if (len == 9 && memcmp(p, "undefined", 9) == 0) {
-        return 23;
+ * the simple value, or -1 when the text is not a reserved word. The
+ * first-byte gate: only "undefined" (len 9, 'u') and "simple(N)"
+ * (len > 9, 's') are reserved, so almost every string is two compares
+ * without a memcmp call. */
+static JR_INLINE int cd_simple_of(const char* p, size_t len) {
+    if (JR_LIKELY(len < 9)) {
+        return -1;
     }
-    if (len > 9 && memcmp(p, "simple(", 7) == 0 && p[len - 1] == ')') {
+    if (p[0] == 'u') {
+        if (len == 9 && memcmp(p, "undefined", 9) == 0) {
+            return 23;
+        }
+        return -1;
+    }
+    if (p[0] != 's' || len == 9 || memcmp(p, "simple(", 7) != 0 || p[len - 1] != ')') {
+        return -1;
+    }
+    {
         uint64_t val = 0;
         for (size_t i = 7; i + 1 < len; i++) {
             if (p[i] < '0' || p[i] > '9') {
@@ -213,7 +225,6 @@ static int cd_simple_of(const char* p, size_t len) {
         }
         return (int)val;
     }
-    return -1;
 }
 
 /* ---- the output buffer -------------------------------------------------
@@ -228,8 +239,13 @@ typedef struct {
     uint32_t len; /* arena span length, or the text key's byte length */
     uint32_t seq; /* insertion index: the sort's stability tiebreak */
     VALUE val;    /* kept alive by the hash on the walk's stack */
-    VALUE key;    /* a plain T_STRING key emitted/sorted without arena
-                     staging (Qnil when the encoded key is in the arena) */
+    const char* p; /* plain text key: RSTRING_PTR(key), NULL for an
+                      arena-staged key. Valid for the whole dump: the
+                      walk runs either inside the GC-pause window or
+                      with compaction off (yep_rb_dump_cbor declines a
+                      compacting host), the key String is held by the
+                      hash on the walk's stack, and the root stays
+                      conservatively marked on the walk's stack. */
 } cdkey;
 
 typedef struct {
@@ -262,7 +278,7 @@ typedef struct {
     VALUE root; /* the object being dumped */
 } cb;
 
-static int cd_value(cb* b, VALUE v);
+static int cd_value_slow(cb* b, VALUE v);
 
 static void cb_release(cb* b) {
     free(b->seen.tab);
@@ -321,8 +337,13 @@ static JR_INLINE int cb_out_reserve(cb* b, size_t extra) {
  * json_dump.c jb_put_run shape): most CBOR keys and short strings are
  * shorter than a library memcpy call is worth. Caller reserved n. */
 static JR_INLINE void cb_put_run(char* d, const char* s, size_t n) {
-    if (n > 16) {
+    if (n > 32) {
         memcpy(d, s, n);
+    } else if (n > 16) {
+        /* two overlapping 16-byte moves: the compiler emits load/store
+         * pairs instead of a libc memcpy call (timestamps, emails) */
+        memcpy(d, s, 16);
+        memcpy(d + n - 16, s + n - 16, 16);
     } else if (n >= 8) {
         uint64_t a, z;
         memcpy(&a, s, 8);
@@ -372,11 +393,25 @@ static int cb_put_head(cb* b, uint8_t mt, uint64_t arg) {
     return 1;
 }
 
-/* A text item's head + payload in ONE reserve and write (the reserved
- * diagnostic words are checked by the caller). Keys and string values
- * are almost all shorter than 16 bytes: the run copy avoids a libc
- * memcpy call per item. */
-static int cb_put_text(cb* b, const char* p, size_t n) {
+/* A container head: the common < 24-member form is one byte (0x60|n for
+ * text, 0x80|n for arrays, 0xa0|n for maps), inline, no cd_put_head. */
+static JR_INLINE int cb_put_nhead(cb* b, uint8_t mt, size_t n) {
+    if (JR_LIKELY(n < 24)) {
+        if (!cb_out_reserve(b, 1)) {
+            return 0;
+        }
+        b->ptr[b->len++] = (char)((mt << 5) | (uint8_t)n);
+        return 1;
+    }
+    return cb_put_head(b, mt, (uint64_t)n);
+}
+
+/* A text item's head + payload in ONE reserve and write. The reserved
+ * diagnostic words are settled by the caller; the common short string
+ * (< 24 bytes: a one-byte head) is inline, the wider head out of line.
+ * Keys and string values are almost all shorter than 16 bytes: the run
+ * copy avoids a libc memcpy call per item. */
+static JR_NOINLINE int cb_put_text_long(cb* b, const char* p, size_t n) {
     if (!cb_out_reserve(b, 9 + n)) {
         return 0;
     }
@@ -385,6 +420,20 @@ static int cb_put_text(cb* b, const char* p, size_t n) {
     cb_put_run(b->ptr + b->len + pos, p, n);
     b->len += pos + n;
     return 1;
+}
+
+static JR_INLINE int cb_put_text_plain(cb* b, const char* p, size_t n) {
+    if (JR_LIKELY(n < 24)) {
+        if (!cb_out_reserve(b, 1 + n)) {
+            return 0;
+        }
+        char* d = b->ptr + b->len;
+        d[0] = (char)(0x60u | (uint8_t)n);
+        cb_put_run(d + 1, p, n);
+        b->len += 1 + n;
+        return 1;
+    }
+    return cb_put_text_long(b, p, n);
 }
 
 /* ---- scratch growth (canonical maps) ---------------------------------- */
@@ -407,23 +456,28 @@ static int cb_arena_reserve(cb* b, size_t n) {
     return 1;
 }
 
-static cdkey* cb_rec_push(cb* b) {
-    if (b->nrecs == b->recs_cap) {
-        size_t cap = b->recs_cap ? b->recs_cap * 2 : 16;
-        cdkey* nr = (cdkey*)realloc(b->recs, cap * sizeof(*nr));
-        if (nr == NULL) {
-            b->err = YEP_CD_NO_MEMORY;
-            return NULL;
-        }
-        b->recs = nr;
-        b->recs_cap = cap;
+static JR_NOINLINE cdkey* cb_rec_push_slow(cb* b) {
+    size_t cap = b->recs_cap ? b->recs_cap * 2 : 16;
+    cdkey* nr = (cdkey*)realloc(b->recs, cap * sizeof(*nr));
+    if (nr == NULL) {
+        b->err = YEP_CD_NO_MEMORY;
+        return NULL;
+    }
+    b->recs = nr;
+    b->recs_cap = cap;
+    return &b->recs[b->nrecs++];
+}
+
+static JR_INLINE cdkey* cb_rec_push(cb* b) {
+    if (JR_UNLIKELY(b->nrecs == b->recs_cap)) {
+        return cb_rec_push_slow(b);
     }
     return &b->recs[b->nrecs++];
 }
 
 /* ---- the seen-container set (the anchor law: one object, one node) ---- */
 
-static size_t cb_val_hash(VALUE v) {
+static JR_INLINE size_t cb_val_hash(VALUE v) {
     uint64_t x = (uint64_t)v;
     x ^= x >> 33;
     x *= 0xff51afd7ed558ccdull;
@@ -432,28 +486,45 @@ static size_t cb_val_hash(VALUE v) {
 }
 
 /* Returns 1 when v is already present (a shared/cyclic container), 0
- * when newly inserted, -1 on memory failure. */
-static int cb_seen_add(cdset* s, VALUE v) {
-    if (s->len * 2 >= s->cap) {
-        size_t ncap = s->cap ? s->cap * 4 : 128;
-        VALUE* nt = (VALUE*)calloc(ncap, sizeof(VALUE));
-        if (nt == NULL) {
-            return -1;
+ * when newly inserted, -1 on memory failure. Grow x4 at a 0.7 load:
+ * the large fixtures' ~40k containers sit in a 65536-slot table
+ * (512 KB) instead of 131072 (1 MB) — the random probe footprint is
+ * the cost on wide documents — with a third fewer rehashes. */
+static JR_NOINLINE int cb_seen_add_slow(cdset* s, VALUE v) {
+    size_t ncap = s->cap ? s->cap * 4 : 256;
+    VALUE* nt = (VALUE*)calloc(ncap, sizeof(VALUE));
+    if (nt == NULL) {
+        return -1;
+    }
+    for (size_t i = 0; i < s->cap; i++) {
+        VALUE e = s->tab[i];
+        if (e == 0) {
+            continue;
         }
-        for (size_t i = 0; i < s->cap; i++) {
-            VALUE e = s->tab[i];
-            if (e == 0) {
-                continue;
-            }
-            size_t j = cb_val_hash(e) & (ncap - 1);
-            while (nt[j] != 0) {
-                j = (j + 1) & (ncap - 1);
-            }
-            nt[j] = e;
+        size_t j = cb_val_hash(e) & (ncap - 1);
+        while (nt[j] != 0) {
+            j = (j + 1) & (ncap - 1);
         }
-        free(s->tab);
-        s->tab = nt;
-        s->cap = ncap;
+        nt[j] = e;
+    }
+    free(s->tab);
+    s->tab = nt;
+    s->cap = ncap;
+    size_t j = cb_val_hash(v) & (ncap - 1);
+    while (nt[j] != 0) {
+        if (nt[j] == v) {
+            return 1;
+        }
+        j = (j + 1) & (ncap - 1);
+    }
+    nt[j] = v;
+    s->len++;
+    return 0;
+}
+
+static JR_INLINE int cb_seen_add(cdset* s, VALUE v) {
+    if (JR_UNLIKELY(s->len * 10 >= s->cap * 7)) {
+        return cb_seen_add_slow(s, v);
     }
     size_t j = cb_val_hash(v) & (s->cap - 1);
     while (s->tab[j] != 0) {
@@ -510,15 +581,15 @@ static JR_INLINE int cd_str_encodings_ok(const cb* b, VALUE s) {
 }
 
 /* The text item: the reserved-words ledger, else a text string. */
-static int cd_put_text(cb* b, const char* p, size_t n) {
+static JR_INLINE int cd_put_text(cb* b, const char* p, size_t n) {
     int sv = cd_simple_of(p, n);
-    if (sv >= 0) {
+    if (JR_UNLIKELY(sv >= 0)) {
         if (sv < 24) {
             return cb_put_byte(b, (uint8_t)(0xE0 | (uint8_t)sv));
         }
         return cb_put_byte(b, 0xF8) && cb_put_byte(b, (uint8_t)sv);
     }
-    return cb_put_text(b, p, n);
+    return cb_put_text_plain(b, p, n);
 }
 
 /* A symbol spells ":name" (the YAMLTree scalar the per-node route emits). */
@@ -536,10 +607,40 @@ static int cd_put_symbol(cb* b, VALUE sym) {
 }
 
 static int cd_put_int(cb* b, VALUE v) {
-    int64_t x;
     if (FIXNUM_P(v)) {
-        x = FIX2LONG(v);
-    } else {
+        /* the common small non-negative integer: head + bytes in one
+         * reserve, no cd_put_head call (ids, ages, counts) */
+        long x = FIX2LONG(v);
+        if (JR_LIKELY(x >= 0 && x <= 0xFFFF)) {
+            if (x < 24) {
+                if (!cb_out_reserve(b, 1)) {
+                    return 0;
+                }
+                b->ptr[b->len++] = (char)x;
+                return 1;
+            }
+            if (x <= 0xFF) {
+                if (!cb_out_reserve(b, 2)) {
+                    return 0;
+                }
+                b->ptr[b->len++] = (char)0x18;
+                b->ptr[b->len++] = (char)x;
+                return 1;
+            }
+            if (!cb_out_reserve(b, 3)) {
+                return 0;
+            }
+            b->ptr[b->len++] = (char)0x19;
+            b->ptr[b->len++] = (char)(x >> 8);
+            b->ptr[b->len++] = (char)x;
+            return 1;
+        }
+        if (x >= 0) {
+            return cb_put_head(b, 0, (uint64_t)x);
+        }
+        return cb_put_head(b, 1, (uint64_t)(-(x + 1)));
+    }
+    {
         /* a Bignum inside int64 rides the integer law (the marshal
          * route's own rule); past either end the walk declines */
         static ID id_between = 0;
@@ -552,12 +653,12 @@ static int cd_put_int(cb* b, VALUE v) {
             b->err = YEP_CD_DECLINE;
             return 0;
         }
-        x = rb_num2ll(v);
+        int64_t x = rb_num2ll(v);
+        if (x >= 0) {
+            return cb_put_head(b, 0, (uint64_t)x);
+        }
+        return cb_put_head(b, 1, (uint64_t)(-(x + 1)));
     }
-    if (x >= 0) {
-        return cb_put_head(b, 0, (uint64_t)x);
-    }
-    return cb_put_head(b, 1, (uint64_t)(-(x + 1)));
 }
 
 static int cd_put_float(cb* b, VALUE v) {
@@ -574,6 +675,27 @@ static int cd_put_float(cb* b, VALUE v) {
     cd_put_float_at((uint8_t*)b->ptr + b->len, &pos, d, width);
     b->len += pos;
     return 1;
+}
+
+/* The value dispatch: strings and integers — the scalars of a
+ * record-shaped document — inline; containers and the rest go to the
+ * out-of-line walker (cd_value_slow). Every recursive call site reads
+ * this wrapper, so a nested string or integer pays no call. */
+static JR_INLINE int cd_value(cb* b, VALUE v) {
+    if (JR_UNLIKELY(b->err)) {
+        return 0;
+    }
+    if (RB_TYPE_P(v, T_STRING)) {
+        if (!cd_str_encodings_ok(b, v)) {
+            b->err = YEP_CD_DECLINE;
+            return 0;
+        }
+        return cd_put_text(b, RSTRING_PTR(v), (size_t)RSTRING_LEN(v));
+    }
+    if (RB_INTEGER_TYPE_P(v)) {
+        return cd_put_int(b, v);
+    }
+    return cd_value_slow(b, v);
 }
 
 /* The remaining key kinds (float, bignum int) into the arena. Booleans,
@@ -712,39 +834,49 @@ static int cd_key_arena(cb* b, VALUE k, uint32_t* off, uint32_t* len) {
     return 1;
 }
 
-/* ---- the canonical map sort (s4.2.1: bytewise on encoded keys) -------- */
-
-/* A plain T_STRING key that encodes as a text string (not one of the
+/* ---- the canonical map sort (s4.2.1: bytewise on encoded keys) --------
+ *
+ * A plain T_STRING key that encodes as a text string (not one of the
  * reserved diagnostic words cd_put_text folds into simple values): the
  * encoded key is the text head + the payload, and the head's bytes are
  * monotonic in the length (0x60+len below 24, 0x78/0x79/0x7a then the
  * big-endian length above), so bytewise encoded-key order is exactly
- * (length, then payload bytes). It needs no arena copy and no second
- * memcpy at emit time: 1 = plain, 0 = stage in the arena (reserved
- * words and non-string kinds), -1 = decline. */
-static int cd_key_plain(const cb* b, VALUE k) {
-    if (!cd_str_encodings_ok(b, k)) {
-        return -1;
-    }
-    const char* sp = RSTRING_PTR(k);
-    size_t sl = (size_t)RSTRING_LEN(k);
-    if (sl > 0xFFFFFF00u) {
-        return -1; /* the record's length field is 32-bit */
-    }
-    return cd_simple_of(sp, sl) < 0 ? 1 : 0;
-}
+ * (length, then payload bytes). Plain keys skip the arena (no copy, no
+ * second memcpy at emit time); reserved words and non-string kinds stage
+ * in the arena. */
 
-static int cdkey_cmp(const cb* b, const cdkey* x, const cdkey* y) {
-    if (x->key != Qnil && y->key != Qnil) {
-        /* both plain text keys: encoded order == (len, payload) */
-        if (x->len != y->len) {
-            return x->len < y->len ? -1 : 1;
+/* Both records plain text keys: encoded order == (len, payload bytes).
+ * Unequal lengths decide on two integer compares; equal lengths (rare in
+ * record-shaped maps) fall to the byte compare. */
+static JR_INLINE int cdkey_cmp_plain(const cb* b, const cdkey* x, const cdkey* y) {
+    (void)b;
+    if (x->len != y->len) {
+        return x->len < y->len ? -1 : 1;
+    }
+    /* equal lengths decide on the first differing byte — an inline
+     * walk for short keys (a libc memcmp call per compare was most of
+     * the sort on the fixed-shape records), memcmp past 16 bytes */
+    if (x->len <= 16) {
+        for (size_t k = 0; k < x->len; k++) {
+            unsigned char a = (unsigned char)x->p[k];
+            unsigned char c = (unsigned char)y->p[k];
+            if (a != c) {
+                return a < c ? -1 : 1;
+            }
         }
-        int c = memcmp(RSTRING_PTR(x->key), RSTRING_PTR(y->key), x->len);
+    } else {
+        int c = memcmp(x->p, y->p, x->len);
         if (c != 0) {
             return c;
         }
-    } else if (x->key == Qnil && y->key == Qnil) {
+    }
+    return x->seq < y->seq ? -1 : (x->seq > y->seq ? 1 : 0); /* stable */
+}
+
+static int cdkey_cmp(const cb* b, const cdkey* x, const cdkey* y) {
+    if (x->p != NULL && y->p != NULL) {
+        return cdkey_cmp_plain(b, x, y);
+    } else if (x->p == NULL && y->p == NULL) {
         size_t m = x->len < y->len ? x->len : y->len;
         int c = memcmp(b->arena + x->off, b->arena + y->off, m);
         if (c != 0) {
@@ -756,12 +888,12 @@ static int cdkey_cmp(const cb* b, const cdkey* x, const cdkey* y) {
     } else {
         /* mixed: compare the arena span with the plain key's virtual
          * encoding (head bytes + payload bytes) */
-        const cdkey* s = x->key != Qnil ? x : y;
-        const cdkey* a = x->key != Qnil ? y : x;
+        const cdkey* s = x->p != NULL ? x : y;
+        const cdkey* a = x->p != NULL ? y : x;
         uint8_t head[9];
         size_t hlen = 0;
         cd_put_head(head, &hlen, 3, (uint64_t)s->len);
-        const uint8_t* sp = (const uint8_t*)RSTRING_PTR(s->key);
+        const uint8_t* sp = (const uint8_t*)s->p;
         const uint8_t* ap = b->arena + a->off;
         size_t slen = hlen + (size_t)s->len;
         size_t alen = a->len;
@@ -778,60 +910,93 @@ static int cdkey_cmp(const cb* b, const cdkey* x, const cdkey* y) {
             c = slen < alen ? -1 : 1;
         }
         if (c != 0) {
-            return x->key != Qnil ? c : -c;
+            return x->p != NULL ? c : -c;
         }
     }
     return x->seq < y->seq ? -1 : (x->seq > y->seq ? 1 : 0); /* stable */
 }
 
+/* bottom-up merge sort without the n^2 for wide maps; the comparator
+ * is inlined through the macro (one instantiation per key mix) */
+#define CD_MERGE_SORT(NAME, CMP_EXPR)                                                              \
+    static void NAME(cb* b, cdkey* r, size_t n) {                                                  \
+        if (b->sort_tmp_cap < n) {                                                                 \
+            cdkey* nt = (cdkey*)realloc(b->sort_tmp, n * sizeof(*nt));                             \
+            if (nt == NULL) {                                                                      \
+                b->err = YEP_CD_NO_MEMORY;                                                         \
+                return;                                                                            \
+            }                                                                                      \
+            b->sort_tmp = nt;                                                                      \
+            b->sort_tmp_cap = n;                                                                   \
+        }                                                                                          \
+        cdkey* tmp = b->sort_tmp;                                                                  \
+        for (size_t width = 1; width < n; width *= 2) {                                            \
+            for (size_t lo = 0; lo < n; lo += 2 * width) {                                         \
+                size_t mid = lo + width < n ? lo + width : n;                                      \
+                size_t hi = lo + 2 * width < n ? lo + 2 * width : n;                               \
+                size_t i = lo, j = mid, k = lo;                                                    \
+                while (i < mid && j < hi) {                                                        \
+                    if ((CMP_EXPR) < 0) {                                                          \
+                        tmp[k++] = r[j++];                                                         \
+                    } else {                                                                       \
+                        tmp[k++] = r[i++];                                                         \
+                    }                                                                              \
+                }                                                                                  \
+                while (i < mid) {                                                                  \
+                    tmp[k++] = r[i++];                                                             \
+                }                                                                                  \
+                while (j < hi) {                                                                   \
+                    tmp[k++] = r[j++];                                                             \
+                }                                                                                  \
+                memcpy(r + lo, tmp + lo, (hi - lo) * sizeof(*r));                                  \
+            }                                                                                      \
+        }                                                                                          \
+    }
+
+#define CD_CMP_PLAIN(b, x, y) cdkey_cmp_plain((b), (x), (y))
+#define CD_CMP_GENERAL(b, x, y) cdkey_cmp((b), (x), (y))
+CD_MERGE_SORT(cd_merge_sort_plain, CD_CMP_PLAIN(b, &r[j], &r[i]))
+CD_MERGE_SORT(cd_merge_sort_general, CD_CMP_GENERAL(b, &r[j], &r[i]))
+#undef CD_CMP_PLAIN
+#undef CD_CMP_GENERAL
+#undef CD_MERGE_SORT
+
 /* stable insertion sort (the engine's own shape) for the common small
- * maps; bottom-up merge sort without the n^2 for wide ones */
-static void cd_recs_sort(cb* b, cdkey* r, size_t n) {
+ * maps — the all-plain comparator inlined: the fixtures' maps sort on
+ * two integer compares per pair; bottom-up merge sort without the n^2
+ * for wide ones */
+static void cd_recs_sort(cb* b, cdkey* r, size_t n, int all_plain) {
     if (n < 2) {
         return;
     }
     if (n <= 24) {
-        for (size_t p = 1; p < n; p++) {
-            cdkey cur = r[p];
-            size_t j = p;
-            while (j > 0 && cdkey_cmp(b, &cur, &r[j - 1]) < 0) {
-                r[j] = r[j - 1];
-                j--;
+        if (all_plain) {
+            for (size_t p = 1; p < n; p++) {
+                cdkey cur = r[p];
+                size_t j = p;
+                while (j > 0 && cdkey_cmp_plain(b, &cur, &r[j - 1]) < 0) {
+                    r[j] = r[j - 1];
+                    j--;
+                }
+                r[j] = cur;
             }
-            r[j] = cur;
+        } else {
+            for (size_t p = 1; p < n; p++) {
+                cdkey cur = r[p];
+                size_t j = p;
+                while (j > 0 && cdkey_cmp(b, &cur, &r[j - 1]) < 0) {
+                    r[j] = r[j - 1];
+                    j--;
+                }
+                r[j] = cur;
+            }
         }
         return;
     }
-    if (b->sort_tmp_cap < n) {
-        cdkey* nt = (cdkey*)realloc(b->sort_tmp, n * sizeof(*nt));
-        if (nt == NULL) {
-            b->err = YEP_CD_NO_MEMORY;
-            return;
-        }
-        b->sort_tmp = nt;
-        b->sort_tmp_cap = n;
-    }
-    cdkey* tmp = b->sort_tmp;
-    for (size_t width = 1; width < n; width *= 2) {
-        for (size_t lo = 0; lo < n; lo += 2 * width) {
-            size_t mid = lo + width < n ? lo + width : n;
-            size_t hi = lo + 2 * width < n ? lo + 2 * width : n;
-            size_t i = lo, j = mid, k = lo;
-            while (i < mid && j < hi) {
-                if (cdkey_cmp(b, &r[j], &r[i]) < 0) {
-                    tmp[k++] = r[j++];
-                } else {
-                    tmp[k++] = r[i++];
-                }
-            }
-            while (i < mid) {
-                tmp[k++] = r[i++];
-            }
-            while (j < hi) {
-                tmp[k++] = r[j++];
-            }
-            memcpy(r + lo, tmp + lo, (hi - lo) * sizeof(*r));
-        }
+    if (all_plain) {
+        cd_merge_sort_plain(b, r, n);
+    } else {
+        cd_merge_sort_general(b, r, n);
     }
 }
 
@@ -896,21 +1061,29 @@ static int cd_pair_key(VALUE key, VALUE val, VALUE arg) {
         return ST_STOP;
     }
     if (RB_TYPE_P(key, T_STRING)) {
-        int plain = cd_key_plain(b, key);
-        if (plain < 0) {
+        if (!cd_str_encodings_ok(b, key)) {
             b->err = YEP_CD_DECLINE;
             b->nrecs--;
             return ST_STOP;
         }
-        if (plain > 0) {
-            /* the hash on the walk's stack keeps the key alive */
+        const char* sp = RSTRING_PTR(key);
+        size_t sl = (size_t)RSTRING_LEN(key);
+        if (sl > 0xFFFFFF00u) {
+            b->err = YEP_CD_DECLINE; /* the record's length field is 32-bit */
+            b->nrecs--;
+            return ST_STOP;
+        }
+        if (cd_simple_of(sp, sl) < 0) {
+            /* plain text key: the hash on the walk's stack keeps the
+             * key alive; p is its payload for the sort and the emit */
             rec->off = 0;
-            rec->len = (uint32_t)RSTRING_LEN(key);
+            rec->len = (uint32_t)sl;
             rec->seq = b->seq++;
             rec->val = val;
-            rec->key = key;
+            rec->p = sp;
             return ST_CONTINUE;
         }
+        /* the reserved diagnostic word: the arena path below */
     }
     if (b->arena_len > 0xFFFFFFFFu - 10) {
         b->err = YEP_CD_DECLINE;
@@ -925,15 +1098,12 @@ static int cd_pair_key(VALUE key, VALUE val, VALUE arg) {
     rec->len = n;
     rec->seq = b->seq++;
     rec->val = val;
-    rec->key = Qnil;
+    rec->p = NULL;
     return ST_CONTINUE;
 }
 
 static int cd_single_pair(VALUE key, VALUE val, VALUE arg) {
     cb* b = (cb*)arg;
-    if (!cb_put_head(b, 5, 1)) {
-        return ST_STOP;
-    }
     if (!cd_pair_key_out(b, key)) {
         return ST_STOP;
     }
@@ -946,10 +1116,13 @@ static int cd_single_pair(VALUE key, VALUE val, VALUE arg) {
 static int cd_map_canon(cb* b, VALUE h) {
     long count = (long)RHASH_SIZE(h);
     if (count == 0) {
-        return cb_put_head(b, 5, 0);
+        return cb_put_byte(b, 0xA0);
     }
     if (count == 1) {
         /* the common single-pair map ({"users" => ...}): nothing to sort */
+        if (!cb_put_byte(b, 0xA1)) {
+            return 0;
+        }
         rb_hash_foreach(h, cd_single_pair, (VALUE)b);
         return b->err == YEP_CD_OK;
     }
@@ -965,13 +1138,14 @@ static int cd_map_canon(cb* b, VALUE h) {
     }
     size_t n = b->nrecs - rec_mark;
     cdkey* recs = b->recs + rec_mark;
-    cd_recs_sort(b, recs, n);
+    /* no arena bytes allocated means every record is a plain string key */
+    cd_recs_sort(b, recs, n, b->arena_len == arena_mark);
     if (b->err) {
         b->nrecs = rec_mark;
         b->arena_len = arena_mark;
         return 0;
     }
-    if (!cb_put_head(b, 5, n)) {
+    if (!cb_put_nhead(b, 5, n)) {
         return 0;
     }
     b->depth++;
@@ -983,9 +1157,10 @@ static int cd_map_canon(cb* b, VALUE h) {
          * grew past recs_cap (the outer pairs then read freed memory:
          * wrong keys/values, or a crash on a garbage offset). */
         const cdkey* rec = &b->recs[rec_mark + i];
-        if (rec->key != Qnil) {
-            /* plain text key: head + payload straight from the String */
-            if (!cb_put_text(b, RSTRING_PTR(rec->key), rec->len)) {
+        if (rec->p != NULL) {
+            /* plain text key: already past the reserved-word ledger —
+             * head + payload straight from the String */
+            if (!cb_put_text_plain(b, rec->p, rec->len)) {
                 return 0;
             }
         } else if (!cb_put(b, b->arena + rec->off, rec->len)) {
@@ -1001,22 +1176,12 @@ static int cd_map_canon(cb* b, VALUE h) {
     return 1;
 }
 
-static int cd_value(cb* b, VALUE v) {
+static int cd_value_slow(cb* b, VALUE v) {
     if (b->err) {
         return 0;
     }
-    /* the dispatch in the order a record-shaped tree holds its values:
-     * strings, then integers, then the containers */
-    if (RB_TYPE_P(v, T_STRING)) {
-        if (!cd_str_encodings_ok(b, v)) {
-            b->err = YEP_CD_DECLINE;
-            return 0;
-        }
-        return cd_put_text(b, RSTRING_PTR(v), (size_t)RSTRING_LEN(v));
-    }
-    if (RB_INTEGER_TYPE_P(v)) {
-        return cd_put_int(b, v);
-    }
+    /* strings and integers are handled inline by cd_value; the rest:
+     * containers, then the leaf kinds */
     if (RB_TYPE_P(v, T_HASH)) {
         if (b->depth >= YEP_CD_MAX_DEPTH) {
             b->err = YEP_CD_DECLINE;
@@ -1029,7 +1194,7 @@ static int cd_value(cb* b, VALUE v) {
         }
         long n = (long)RHASH_SIZE(v);
         if (!b->canonical) {
-            if (!cb_put_head(b, 5, (uint64_t)n)) {
+            if (!cb_put_nhead(b, 5, (size_t)n)) {
                 return 0;
             }
             cd_pair_arg arg;
@@ -1053,7 +1218,7 @@ static int cd_value(cb* b, VALUE v) {
             return 0;
         }
         long n = RARRAY_LEN(v);
-        if (!cb_put_head(b, 4, (uint64_t)n)) {
+        if (!cb_put_nhead(b, 4, (size_t)n)) {
             return 0;
         }
         b->depth++;

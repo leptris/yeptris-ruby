@@ -76,7 +76,7 @@ typedef struct {
     VALUE err_reason;  /* the transcoder's message (same) */
 } jb;
 
-static void jb_value(jb* b, VALUE v);
+static void jb_value_slow(jb* b, VALUE v);
 
 static JR_NOINLINE int jb_grow(jb* b, size_t need) {
     if (b->out == Qnil) {
@@ -119,8 +119,14 @@ static JR_INLINE int jb_reserve(jb* b, size_t extra) {
  * payload was a call per string (the materializer's tag-load lesson,
  * again — most JSON strings are shorter than its prologue is worth). */
 static JR_INLINE void jb_put_run(char* d, const char* s, long n) {
-    if (n > 16) {
+    if (n > 32) {
         memcpy(d, s, (size_t)n);
+    } else if (n > 16) {
+        /* two overlapping 16-byte moves (constant-size copies the
+         * compiler emits as load/store pairs — emails and timestamps
+         * are 17-20 bytes and used to call libc memcpy) */
+        memcpy(d, s, 16);
+        memcpy(d + n - 16, s + n - 16, 16);
     } else if (n >= 8) {
         uint64_t a, z;
         memcpy(&a, s, 8);
@@ -221,7 +227,48 @@ static VALUE yep_jb_to_utf8(jb* b, VALUE str) {
     return out;
 }
 
-static void jb_string(jb* b, VALUE s) {
+/* 1 when no byte of p[0..n-1] needs escaping. Short strings (nearly
+ * every key and value in a record-shaped document) are one or two
+ * overlapping word tests, never a byte loop: n >= 8 checks the head 8
+ * and the last 8; 4..7 checks the first 4 and the last 4; below 4 the
+ * table judges at most three bytes. A flagged (or false-positive lane)
+ * sends the caller to the exact byte-wise walk. */
+static JR_INLINE int jb_scan_clean(const char* p, long n) {
+    if (n >= 8) {
+        long i = 0;
+        while (n - i > 8) {
+            uint64_t w;
+            memcpy(&w, p + i, 8);
+            if (YEP_STR_MASK(w) != 0) {
+                return 0;
+            }
+            i += 8;
+        }
+        uint64_t w;
+        memcpy(&w, p + n - 8, 8);
+        return YEP_STR_MASK(w) == 0;
+    }
+    if (n >= 4) {
+        uint32_t a, z;
+        memcpy(&a, p, 4);
+        memcpy(&z, p + n - 4, 4);
+        return (YEP_STR_MASK32(a) | YEP_STR_MASK32(z)) == 0;
+    }
+    for (long k = 0; k < n; k++) {
+        if (yep_jb_esc[(unsigned char)p[k]]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* The exact byte-wise walk: another encoding that needs transcoding, or
+ * a string with an escape. Escapes expand (\u00xx: six bytes for one),
+ * so every write after the first escape is checked; the opening quote is
+ * already written by the caller's reserve (n + 2 covers an escape-free
+ * string whole — an unchecked run once overran the buffer,
+ * leptris/yeptris#1844). */
+static JR_NOINLINE void jb_string_slow(jb* b, VALUE s) {
     /* RB_ENCODING_GET (rb_enc_get_index's public inline alias): a flag
      * read for every standard encoding — no call into libruby on the
      * hot path, where the first compare answers "UTF-8" and the walk
@@ -242,10 +289,6 @@ static void jb_string(jb* b, VALUE s) {
      * the guard the compiler is free to drop s after p is taken, and a
      * GC during the reserve could then reclaim or (under compaction)
      * move the object whose bytes p points at. */
-    /* n + 2 covers an escape-free string whole; an escape writes more
-     * bytes than it consumes (\u00xx: six for one), so every write after
-     * the first escape is checked — an unchecked run then overran the
-     * buffer (leptris/yeptris#1844) */
     if (!jb_reserve(b, (size_t)n + 2)) {
         RB_GC_GUARD(s);
         return;
@@ -322,9 +365,51 @@ static void jb_string(jb* b, VALUE s) {
     RB_GC_GUARD(s);
 }
 
+/* The escape-free fast path (almost every string): one scan, then the
+ * two quotes and the payload in ONE reserve. Anything with an escape or
+ * another encoding goes to the exact walk above. */
+static JR_INLINE void jb_string(jb* b, VALUE s) {
+    int idx = RB_ENCODING_GET(s);
+    if (JR_UNLIKELY(idx != yep_jb_enc_utf8 && idx != yep_jb_enc_usascii && idx != yep_jb_enc_binary)) {
+        if (rb_enc_str_coderange(s) != ENC_CODERANGE_7BIT) {
+            jb_string_slow(b, s);
+            return;
+        }
+    }
+    const char* p = RSTRING_PTR(s);
+    long n = RSTRING_LEN(s);
+    if (JR_LIKELY(jb_scan_clean(p, n))) {
+        if (JR_UNLIKELY(!jb_reserve(b, (size_t)n + 2))) {
+            RB_GC_GUARD(s);
+            return;
+        }
+        char* d = b->ptr + b->len;
+        d[0] = '"';
+        jb_put_run(d + 1, p, n);
+        d[n + 1] = '"';
+        b->len += (size_t)n + 2;
+        RB_GC_GUARD(s);
+        return;
+    }
+    jb_string_slow(b, s);
+}
+
 static void jb_int(jb* b, VALUE v) {
     if (FIXNUM_P(v)) {
         long x = FIX2LONG(v);
+        if (JR_LIKELY(x >= 0 && x < 100)) {
+            /* the common small id/count: one or two digits, no loop */
+            if (JR_UNLIKELY(!jb_reserve(b, 2))) {
+                return;
+            }
+            if (x < 10) {
+                b->ptr[b->len++] = (char)('0' + x);
+                return;
+            }
+            b->ptr[b->len++] = (char)('0' + x / 10);
+            b->ptr[b->len++] = (char)('0' + x % 10);
+            return;
+        }
         char tmp[24];
         int n = 0;
         /* negate in unsigned: LONG_MIN has no positive long */
@@ -346,6 +431,24 @@ static void jb_int(jb* b, VALUE v) {
     }
     VALUE s = rb_obj_as_string(v); /* Bignum#to_s: base 10 */
     JB_PUT_CHECK(b, RSTRING_PTR(s), RSTRING_LEN(s));
+}
+
+/* The value dispatch: strings and integers — the scalars of a
+ * record-shaped document — inline; containers and the rest go to the
+ * out-of-line walker (jb_value_slow). */
+static JR_INLINE void jb_value(jb* b, VALUE v) {
+    if (b->err) {
+        return;
+    }
+    if (RB_TYPE_P(v, T_STRING)) {
+        jb_string(b, v);
+        return;
+    }
+    if (RB_INTEGER_TYPE_P(v)) {
+        jb_int(b, v);
+        return;
+    }
+    jb_value_slow(b, v);
 }
 
 static void jb_float(jb* b, VALUE v) {
@@ -421,13 +524,47 @@ static int jb_hash_i(VALUE key, VALUE val, VALUE arg) {
     if (b->err) {
         return ST_STOP;
     }
+    int first = a->first;
+    a->first = 0;
+    if (JR_LIKELY(RB_TYPE_P(key, T_STRING))) {
+        /* the common string key: ["," ] "key" ":" in ONE reserve, the
+         * escape-free scan inline (jb_string's fast path, plus the
+         * separator and the colon folded in) */
+        VALUE s = key;
+        int idx = RB_ENCODING_GET(s);
+        if (JR_LIKELY(idx == yep_jb_enc_utf8 || idx == yep_jb_enc_usascii || idx == yep_jb_enc_binary ||
+                      rb_enc_str_coderange(s) == ENC_CODERANGE_7BIT)) {
+            const char* p = RSTRING_PTR(s);
+            long n = RSTRING_LEN(s);
+            if (JR_LIKELY(jb_scan_clean(p, n))) {
+                size_t need = (size_t)n + 3 + (first ? 0 : 1);
+                if (JR_UNLIKELY(!jb_reserve(b, need))) {
+                    RB_GC_GUARD(s);
+                    return ST_STOP;
+                }
+                char* d = b->ptr + b->len;
+                size_t o = 0;
+                if (!first) {
+                    d[o++] = ',';
+                }
+                d[o++] = '"';
+                jb_put_run(d + o, p, n);
+                o += (size_t)n;
+                d[o++] = '"';
+                d[o++] = ':';
+                b->len += o;
+                RB_GC_GUARD(s);
+                jb_value(b, val);
+                return b->err ? ST_STOP : ST_CONTINUE;
+            }
+        }
+    }
     if (!jb_reserve(b, 1)) {
         return ST_STOP;
     }
-    if (!a->first) {
+    if (!first) {
         b->ptr[b->len++] = ',';
     }
-    a->first = 0;
     jb_key(b, key);
     if (b->err) {
         return ST_STOP;
@@ -476,21 +613,12 @@ static void jb_container_value(jb* b, VALUE v) {
     JB_PUT_CHECK(b, "]", 1);
 }
 
-static void jb_value(jb* b, VALUE v) {
+static void jb_value_slow(jb* b, VALUE v) {
     if (b->err) {
         return;
     }
-    /* the dispatch in the order a record-shaped tree holds its values:
-     * strings, then integers, then the containers — a container used to
-     * sit behind six compares */
-    if (RB_TYPE_P(v, T_STRING)) {
-        jb_string(b, v);
-        return;
-    }
-    if (RB_INTEGER_TYPE_P(v)) {
-        jb_int(b, v);
-        return;
-    }
+    /* strings and integers are handled inline by jb_value; the rest:
+     * containers first, then the leaf kinds */
     if (RB_TYPE_P(v, T_HASH) || RB_TYPE_P(v, T_ARRAY)) {
         if (b->depth >= YEP_JB_MAX_DEPTH) {
             b->err = YEP_JB_TOO_DEEP;
