@@ -224,10 +224,12 @@ static int cd_simple_of(const char* p, size_t len) {
 #define YEP_CD_STACK 512
 
 typedef struct {
-    uint32_t off; /* into the arena */
-    uint32_t len;
+    uint32_t off; /* into the arena (arena-staged keys only) */
+    uint32_t len; /* arena span length, or the text key's byte length */
     uint32_t seq; /* insertion index: the sort's stability tiebreak */
     VALUE val;    /* kept alive by the hash on the walk's stack */
+    VALUE key;    /* a plain T_STRING key emitted/sorted without arena
+                     staging (Qnil when the encoded key is in the arena) */
 } cdkey;
 
 typedef struct {
@@ -277,11 +279,7 @@ static void cb_release(cb* b) {
     }
 }
 
-static int cb_out_reserve(cb* b, size_t extra) {
-    size_t need = b->len + extra;
-    if (need <= b->capa) {
-        return 1;
-    }
+static JR_NOINLINE int cb_out_reserve_slow(cb* b, size_t need) {
     if (b->out == Qnil) {
         size_t capa = 4096;
         while (capa < need) {
@@ -309,6 +307,41 @@ static int cb_out_reserve(cb* b, size_t extra) {
     return 1;
 }
 
+/* The fast path is one compare in the caller (every scalar item
+ * reserves); only the buffer-type switch slows down into the grow. */
+static JR_INLINE int cb_out_reserve(cb* b, size_t extra) {
+    size_t need = b->len + extra;
+    if (!JR_UNLIKELY(need > b->capa)) {
+        return 1;
+    }
+    return cb_out_reserve_slow(b, need);
+}
+
+/* A run of up to 16 bytes is two overlapping loads and stores (the
+ * json_dump.c jb_put_run shape): most CBOR keys and short strings are
+ * shorter than a library memcpy call is worth. Caller reserved n. */
+static JR_INLINE void cb_put_run(char* d, const char* s, size_t n) {
+    if (n > 16) {
+        memcpy(d, s, n);
+    } else if (n >= 8) {
+        uint64_t a, z;
+        memcpy(&a, s, 8);
+        memcpy(&z, s + n - 8, 8);
+        memcpy(d, &a, 8);
+        memcpy(d + n - 8, &z, 8);
+    } else if (n >= 4) {
+        uint32_t a, z;
+        memcpy(&a, s, 4);
+        memcpy(&z, s + n - 4, 4);
+        memcpy(d, &a, 4);
+        memcpy(d + n - 4, &z, 4);
+    } else {
+        for (size_t k = 0; k < n; k++) {
+            d[k] = s[k];
+        }
+    }
+}
+
 static int cb_put(cb* b, const void* p, size_t n) {
     if (n == 0) {
         return 1;
@@ -316,7 +349,7 @@ static int cb_put(cb* b, const void* p, size_t n) {
     if (!cb_out_reserve(b, n)) {
         return 0;
     }
-    memcpy(b->ptr + b->len, p, n);
+    cb_put_run(b->ptr + b->len, (const char*)p, n);
     b->len += n;
     return 1;
 }
@@ -336,6 +369,21 @@ static int cb_put_head(cb* b, uint8_t mt, uint64_t arg) {
     size_t pos = 0;
     cd_put_head((uint8_t*)b->ptr + b->len, &pos, mt, arg);
     b->len += pos;
+    return 1;
+}
+
+/* A text item's head + payload in ONE reserve and write (the reserved
+ * diagnostic words are checked by the caller). Keys and string values
+ * are almost all shorter than 16 bytes: the run copy avoids a libc
+ * memcpy call per item. */
+static int cb_put_text(cb* b, const char* p, size_t n) {
+    if (!cb_out_reserve(b, 9 + n)) {
+        return 0;
+    }
+    size_t pos = 0;
+    cd_put_head((uint8_t*)b->ptr + b->len, &pos, 3, (uint64_t)n);
+    cb_put_run(b->ptr + b->len + pos, p, n);
+    b->len += pos + n;
     return 1;
 }
 
@@ -423,13 +471,39 @@ static int cb_seen_add(cdset* s, VALUE v) {
 
 /* yep_utf8_validate, via Ruby's own coderange cache: UTF-8 strings must
  * be valid, US-ASCII / ASCII-8BIT strings ASCII-only; anything in
- * another encoding is declined (the ladder owns its bytes/errors). */
-static int cd_str_encodings_ok(const cb* b, VALUE s) {
+ * another encoding is declined (the ladder owns its bytes/errors).
+ * Ruby 3.2+ exposes the cached range inline (ruby/internal/encoding/
+ * coderange.h): a cached 7BIT/VALID/BROKEN answers without the
+ * rb_enc_str_coderange call; an UNKNOWN range still calls it to
+ * compute and cache. */
+#if defined(RUBY_API_VERSION_CODE) && RUBY_API_VERSION_CODE >= 30200
+#define YEP_CD_INLINE_CODERANGE 1
+#endif
+
+static JR_INLINE int cd_str_encodings_ok(const cb* b, VALUE s) {
     int idx = RB_ENCODING_GET(s);
     if (idx == b->enc_utf8) {
+#if defined(YEP_CD_INLINE_CODERANGE)
+        int cr = (int)RB_ENC_CODERANGE(s);
+        if (cr == RUBY_ENC_CODERANGE_VALID || cr == RUBY_ENC_CODERANGE_7BIT) {
+            return 1;
+        }
+        if (cr == RUBY_ENC_CODERANGE_BROKEN) {
+            return 0;
+        }
+#endif
         return rb_enc_str_coderange(s) != ENC_CODERANGE_BROKEN;
     }
     if (idx == b->enc_usascii || idx == b->enc_binary) {
+#if defined(YEP_CD_INLINE_CODERANGE)
+        int cr = (int)RB_ENC_CODERANGE(s);
+        if (cr == RUBY_ENC_CODERANGE_7BIT) {
+            return 1;
+        }
+        if (cr == RUBY_ENC_CODERANGE_VALID || cr == RUBY_ENC_CODERANGE_BROKEN) {
+            return 0;
+        }
+#endif
         return rb_enc_str_coderange(s) == ENC_CODERANGE_7BIT;
     }
     return 0;
@@ -444,7 +518,7 @@ static int cd_put_text(cb* b, const char* p, size_t n) {
         }
         return cb_put_byte(b, 0xF8) && cb_put_byte(b, (uint8_t)sv);
     }
-    return cb_put_head(b, 3, n) && cb_put(b, p, n);
+    return cb_put_text(b, p, n);
 }
 
 /* A symbol spells ":name" (the YAMLTree scalar the per-node route emits). */
@@ -640,14 +714,72 @@ static int cd_key_arena(cb* b, VALUE k, uint32_t* off, uint32_t* len) {
 
 /* ---- the canonical map sort (s4.2.1: bytewise on encoded keys) -------- */
 
-static int cdkey_cmp(const cb* b, const cdkey* x, const cdkey* y) {
-    size_t m = x->len < y->len ? x->len : y->len;
-    int c = memcmp(b->arena + x->off, b->arena + y->off, m);
-    if (c != 0) {
-        return c;
+/* A plain T_STRING key that encodes as a text string (not one of the
+ * reserved diagnostic words cd_put_text folds into simple values): the
+ * encoded key is the text head + the payload, and the head's bytes are
+ * monotonic in the length (0x60+len below 24, 0x78/0x79/0x7a then the
+ * big-endian length above), so bytewise encoded-key order is exactly
+ * (length, then payload bytes). It needs no arena copy and no second
+ * memcpy at emit time: 1 = plain, 0 = stage in the arena (reserved
+ * words and non-string kinds), -1 = decline. */
+static int cd_key_plain(const cb* b, VALUE k) {
+    if (!cd_str_encodings_ok(b, k)) {
+        return -1;
     }
-    if (x->len != y->len) {
-        return x->len < y->len ? -1 : 1;
+    const char* sp = RSTRING_PTR(k);
+    size_t sl = (size_t)RSTRING_LEN(k);
+    if (sl > 0xFFFFFF00u) {
+        return -1; /* the record's length field is 32-bit */
+    }
+    return cd_simple_of(sp, sl) < 0 ? 1 : 0;
+}
+
+static int cdkey_cmp(const cb* b, const cdkey* x, const cdkey* y) {
+    if (x->key != Qnil && y->key != Qnil) {
+        /* both plain text keys: encoded order == (len, payload) */
+        if (x->len != y->len) {
+            return x->len < y->len ? -1 : 1;
+        }
+        int c = memcmp(RSTRING_PTR(x->key), RSTRING_PTR(y->key), x->len);
+        if (c != 0) {
+            return c;
+        }
+    } else if (x->key == Qnil && y->key == Qnil) {
+        size_t m = x->len < y->len ? x->len : y->len;
+        int c = memcmp(b->arena + x->off, b->arena + y->off, m);
+        if (c != 0) {
+            return c;
+        }
+        if (x->len != y->len) {
+            return x->len < y->len ? -1 : 1;
+        }
+    } else {
+        /* mixed: compare the arena span with the plain key's virtual
+         * encoding (head bytes + payload bytes) */
+        const cdkey* s = x->key != Qnil ? x : y;
+        const cdkey* a = x->key != Qnil ? y : x;
+        uint8_t head[9];
+        size_t hlen = 0;
+        cd_put_head(head, &hlen, 3, (uint64_t)s->len);
+        const uint8_t* sp = (const uint8_t*)RSTRING_PTR(s->key);
+        const uint8_t* ap = b->arena + a->off;
+        size_t slen = hlen + (size_t)s->len;
+        size_t alen = a->len;
+        size_t m = slen < alen ? slen : alen;
+        int c = 0;
+        for (size_t i = 0; i < m; i++) {
+            uint8_t sb = i < hlen ? head[i] : sp[i - hlen];
+            if (sb != ap[i]) {
+                c = sb < ap[i] ? -1 : 1;
+                break;
+            }
+        }
+        if (c == 0 && slen != alen) {
+            c = slen < alen ? -1 : 1;
+        }
+        if (c != 0) {
+            return x->key != Qnil ? c : -c;
+        }
     }
     return x->seq < y->seq ? -1 : (x->seq > y->seq ? 1 : 0); /* stable */
 }
@@ -763,6 +895,23 @@ static int cd_pair_key(VALUE key, VALUE val, VALUE arg) {
     if (rec == NULL) {
         return ST_STOP;
     }
+    if (RB_TYPE_P(key, T_STRING)) {
+        int plain = cd_key_plain(b, key);
+        if (plain < 0) {
+            b->err = YEP_CD_DECLINE;
+            b->nrecs--;
+            return ST_STOP;
+        }
+        if (plain > 0) {
+            /* the hash on the walk's stack keeps the key alive */
+            rec->off = 0;
+            rec->len = (uint32_t)RSTRING_LEN(key);
+            rec->seq = b->seq++;
+            rec->val = val;
+            rec->key = key;
+            return ST_CONTINUE;
+        }
+    }
     if (b->arena_len > 0xFFFFFFFFu - 10) {
         b->err = YEP_CD_DECLINE;
         return ST_STOP;
@@ -776,6 +925,7 @@ static int cd_pair_key(VALUE key, VALUE val, VALUE arg) {
     rec->len = n;
     rec->seq = b->seq++;
     rec->val = val;
+    rec->key = Qnil;
     return ST_CONTINUE;
 }
 
@@ -833,7 +983,12 @@ static int cd_map_canon(cb* b, VALUE h) {
          * grew past recs_cap (the outer pairs then read freed memory:
          * wrong keys/values, or a crash on a garbage offset). */
         const cdkey* rec = &b->recs[rec_mark + i];
-        if (!cb_put(b, b->arena + rec->off, rec->len)) {
+        if (rec->key != Qnil) {
+            /* plain text key: head + payload straight from the String */
+            if (!cb_put_text(b, RSTRING_PTR(rec->key), rec->len)) {
+                return 0;
+            }
+        } else if (!cb_put(b, b->arena + rec->off, rec->len)) {
             return 0;
         }
         if (!cd_value(b, rec->val)) {
