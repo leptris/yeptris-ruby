@@ -921,6 +921,7 @@ static int cdkey_cmp(const cb* b, const cdkey* x, const cdkey* y) {
 #define CD_MERGE_SORT(NAME, CMP_EXPR)                                                              \
     static void NAME(cb* b, cdkey* r, size_t n) {                                                  \
         if (b->sort_tmp_cap < n) {                                                                 \
+            /* GC: scanned-holder — the dump runs inside the GC-paused window (b->gc_paused) */    \
             cdkey* nt = (cdkey*)realloc(b->sort_tmp, n * sizeof(*nt));                             \
             if (nt == NULL) {                                                                      \
                 b->err = YEP_CD_NO_MEMORY;                                                         \
