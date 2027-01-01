@@ -237,21 +237,18 @@ static JR_INLINE int jb_scan_clean(const char* p, long n) {
     if (n >= 8) {
         long i = 0;
         while (n - i > 8) {
-            uint64_t w;
-            memcpy(&w, p + i, 8);
+            uint64_t w = jr_load_le64(p + i);
             if (YEP_STR_MASK(w) != 0) {
                 return 0;
             }
             i += 8;
         }
-        uint64_t w;
-        memcpy(&w, p + n - 8, 8);
+        uint64_t w = jr_load_le64(p + n - 8);
         return YEP_STR_MASK(w) == 0;
     }
     if (n >= 4) {
-        uint32_t a, z;
-        memcpy(&a, p, 4);
-        memcpy(&z, p + n - 4, 4);
+        uint32_t a = jr_load_le32(p);
+        uint32_t z = jr_load_le32(p + n - 4);
         return (YEP_STR_MASK32(a) | YEP_STR_MASK32(z)) == 0;
     }
     for (long k = 0; k < n; k++) {
@@ -301,8 +298,7 @@ static JR_NOINLINE void jb_string_slow(jb* b, VALUE s) {
          * flagged byte is judged by the table below (the filter's false
          * positives land there and advance by one) */
         if (n - i >= 8) {
-            uint64_t w;
-            memcpy(&w, p + i, 8);
+            uint64_t w = jr_load_le64(p + i);
             uint64_t m = YEP_STR_MASK(w);
             if (m == 0) {
                 i += 8;

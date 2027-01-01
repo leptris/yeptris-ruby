@@ -7,6 +7,7 @@
 
 #include <ruby.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* The hot paths are fused single functions (the value dispatch, the
@@ -51,18 +52,53 @@ static JR_INLINE unsigned jr_ctz64(uint64_t x) {
 #endif
 }
 
-/* Byte-lane helpers, endian-neutral (s390x rides the gem's floor): a
- * 4-byte text compare, and the byte index of the lowest flagged lane of
- * an 8-byte SWAR mask. */
+/* Endian-neutral SWAR: the loads normalize to little-endian word order
+ * (the byte at p[k] lands in bits 8k..8k+7 of the word) on EVERY target
+ * — byte-swapped on the big-endian ones (s390x). The filters and lane
+ * macros then mean the same thing everywhere, and YEP_LANE(m) is the
+ * LOWEST-index flagged byte. (The old big-endian branch decoded the ctz
+ * to the LAST flagged byte, so the scanner closed a string on a later
+ * quote and JSON.load rejected valid input — the s390x-linux-musl
+ * report: not strict JSON at byte 10 of a teptris violation array.) */
+static JR_INLINE uint64_t jr_load_le64(const void* p) {
+    uint64_t w;
+    memcpy(&w, p, 8);
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
-#define YEP_U32(a, b, c, d) \
-    (((uint32_t)(a) << 24) | ((uint32_t)(b) << 16) | ((uint32_t)(c) << 8) | (uint32_t)(d))
-#define YEP_LANE(m) (7u - ((unsigned)jr_ctz64(m) >> 3))
+#if defined(__GNUC__) || defined(__clang__)
+    w = __builtin_bswap64(w);
+#elif defined(_MSC_VER)
+    w = _byteswap_uint64(w);
 #else
+    w = ((w & 0x00000000000000FFull) << 56) | ((w & 0x000000000000FF00ull) << 40) |
+        ((w & 0x0000000000FF0000ull) << 24) | ((w & 0x00000000FF000000ull) << 8) |
+        ((w & 0x000000FF00000000ull) >> 8) | ((w & 0x0000FF0000000000ull) >> 24) |
+        ((w & 0x00FF000000000000ull) >> 40) | ((w & 0xFF00000000000000ull) >> 56);
+#endif
+#endif
+    return w;
+}
+
+static JR_INLINE uint32_t jr_load_le32(const void* p) {
+    uint32_t w;
+    memcpy(&w, p, 4);
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+#if defined(__GNUC__) || defined(__clang__)
+    w = __builtin_bswap32(w);
+#elif defined(_MSC_VER)
+    w = _byteswap_ulong(w);
+#else
+    w = ((w & 0x000000FFu) << 24) | ((w & 0x0000FF00u) << 8) | ((w & 0x00FF0000u) >> 8) |
+        ((w & 0xFF000000u) >> 24);
+#endif
+#endif
+    return w;
+}
+
+/* The little-endian constant the normalized 4-byte load compares against
+ * (the literal words true/false/null). */
 #define YEP_U32(a, b, c, d) \
     ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
 #define YEP_LANE(m) ((unsigned)jr_ctz64(m) >> 3)
-#endif
 
 /* SWAR filters for one 8-byte word: a lane's high bit is set when the
  * byte is '"', '\' or below 0x20. Filters only — a flagged byte is
@@ -80,10 +116,6 @@ static JR_INLINE unsigned jr_ctz64(uint64_t x) {
 #define YEP_BELOW20_32(w) ((((w) - 0x20202020u) & ~(w)) & 0x80808080u)
 #define YEP_STR_MASK32(w) \
     (YEP_HASZERO32((w) ^ 0x22222222u) | YEP_HASZERO32((w) ^ 0x5C5C5C5Cu) | YEP_BELOW20_32(w))
-#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
-#define YEP_LANE32(m) (3u - ((unsigned)jr_ctz64(m) >> 3))
-#else
 #define YEP_LANE32(m) ((unsigned)jr_ctz64(m) >> 3)
-#endif
 
 #endif /* YEP_JSON_SWAR_H */

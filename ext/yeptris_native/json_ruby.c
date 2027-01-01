@@ -277,8 +277,7 @@ static JR_INLINE int jr_scan_string(const char* p, size_t len, size_t open, size
     size_t i = open + 1;
     for (;;) {
         if (len - i >= 8) {
-            uint64_t w;
-            memcpy(&w, p + i, 8);
+            uint64_t w = jr_load_le64(p + i);
             uint64_t m = YEP_STR_MASK(w);
             if (m == 0) {
                 i += 8;
@@ -287,9 +286,8 @@ static JR_INLINE int jr_scan_string(const char* p, size_t len, size_t open, size
                  * values never reach here) */
                 if (i - (open + 1) >= 16) {
                     while (len - i >= 16) {
-                        uint64_t a, b;
-                        memcpy(&a, p + i, 8);
-                        memcpy(&b, p + i + 8, 8);
+                        uint64_t a = jr_load_le64(p + i);
+                        uint64_t b = jr_load_le64(p + i + 8);
                         if ((YEP_STR_MASK(a) | YEP_STR_MASK(b)) != 0) {
                             break;
                         }
@@ -300,8 +298,7 @@ static JR_INLINE int jr_scan_string(const char* p, size_t len, size_t open, size
             }
             i += (long)YEP_LANE(m);
         } else if (len - i >= 4) {
-            uint32_t w;
-            memcpy(&w, p + i, 4);
+            uint32_t w = jr_load_le32(p + i);
             uint32_t m = YEP_STR_MASK32(w);
             if (m == 0) {
                 i += 4;
@@ -561,8 +558,7 @@ value: /* a value is expected at j->i */
             const size_t need = (c == 'f') ? 5u : 4u;
             int ok = 0;
             if (len - at >= need) {
-                uint32_t w;
-                memcpy(&w, p + at, 4);
+                uint32_t w = jr_load_le32(p + at);
                 ok = (c == 't') ? (w == YEP_U32('t', 'r', 'u', 'e'))
                                 : (c == 'f') ? (w == YEP_U32('f', 'a', 'l', 's'))
                                              : (w == YEP_U32('n', 'u', 'l', 'l'));
