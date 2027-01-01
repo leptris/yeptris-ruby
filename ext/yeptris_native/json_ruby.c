@@ -34,6 +34,13 @@
  * is not defined, evaluates to 0"), so the branch always took
  * rb_hash_new() and the exact-capacity allocation never ran. */
 #include <ruby/version.h>
+#if defined(RUBY_API_VERSION_CODE) && RUBY_API_VERSION_CODE >= 40100
+/* Ruby 4.1+ moved GC disable to per-Ractor holds on the process-wide
+ * switch: the window below is held per Ractor through Ractor-local
+ * storage (see the window comment). */
+#define YEP_GC_RACTOR_HOLDS 1
+#include <ruby/ractor.h>
+#endif
 #if RUBY_API_VERSION_MAJOR > 3 || (RUBY_API_VERSION_MAJOR == 3 && RUBY_API_VERSION_MINOR >= 2)
 #define HASH_NEW_CAPA(n) rb_hash_new_capa(n)
 #else
@@ -773,7 +780,17 @@ static VALUE yep_gc_minor_opts = Qnil; /* frozen {full_mark: false, immediate_sw
  * (rb_gc_register_mark_object would only park it in the VM's mark
  * array, which is itself movable: under GC.compact the hash moves and
  * this C copy goes stale). */
+#ifdef YEP_GC_RACTOR_HOLDS
+/* the window's per-Ractor state slot (created once at Init, main thread) */
+static rb_ractor_local_key_t yep_gc_hold_key = NULL;
+#endif
+
 void yep_rb_init_json(void) {
+#ifdef YEP_GC_RACTOR_HOLDS
+    if (yep_gc_hold_key == NULL) {
+        yep_gc_hold_key = rb_ractor_local_storage_value_newkey();
+    }
+#endif
     if (yep_gc_minor_opts == Qnil) {
         VALUE opts = rb_hash_new();
         rb_hash_aset(opts, ID2SYM(rb_intern("full_mark")), Qfalse);
@@ -803,33 +820,57 @@ int yep_rb_gc_compacting(void) {
 }
 
 /* ---- the shared GC-pause window ----------------------------------------
- * rb_gc_disable/rb_gc_enable drive ONE process-wide flag, and concurrent
- * disable/enable pairs from parallel Ractors lose updates: a balanced
- * pair can leave GC disabled (verified on Ruby 4.0.7 — parallel Ractors
- * doing GC.disable/GC.enable leave the main Ractor's GC off). Every
- * pause window in this extension (the JSON parse, the CBOR decode, the
- * YAML loader) therefore funnels through yep_rb_gc_pause_enter/leave:
- * the FIRST entrant disables GC (paused_on remembers whether GC was on,
- * so a caller that had disabled GC itself keeps it disabled), later
- * entrants ride the open window, and the LAST leaver re-enables only
- * when the opener paused it.
+ * rb_gc_disable/rb_gc_enable drive Ruby's GC-off switch. Ruby < 4.1 keeps
+ * ONE process-wide flag, and concurrent disable/enable pairs from parallel
+ * Ractors lose updates: a balanced pair can leave GC disabled (verified on
+ * Ruby 4.0.7 — parallel Ractors doing GC.disable/GC.enable leave the main
+ * Ractor's GC off). Ruby 4.1 moved the switch to PER-RACTOR holds
+ * (NEWS 4.1: "GC.disable in any Ractor stops automatic GC in all Ractors
+ * until every Ractor that called it has called GC.enable. One Ractor's
+ * GC.enable no longer overrides another Ractor's GC.disable"), and
+ * rb_gc_disable/rb_gc_enable act on the CALLING Ractor's objspace flag.
  *
- * The spinlock guards ONLY the window's state transitions (the active
- * counter, paused_on, open). It is never held across rb_gc_disable(),
- * because rb_gc_disable() finishes any pending incremental marking or
- * lazy sweep through gc_rest(): that call runs arbitrary object dfree
- * callbacks, takes Ruby's VM lock, and (when incremental marking is
- * pending) enters a Ractor barrier that waits for every other Ractor to
- * reach a checkpoint. A Ractor waiting on this spinlock never reaches
- * one, and a dfree that re-enters a Yeptris native face would wait on
- * the same lock from the same thread — either way the process hangs
- * (yeptris-ruby#544). The opener therefore disables the GC outside the
- * lock and publishes `open` afterwards; an entrant that joins the
- * window before the opener's rb_gc_disable() has returned sees
- * `open == 0` and runs the GC-live lane instead of assuming the pause
- * (yep_rb_gc_window_open). rb_gc_enable() is a single flag store that
- * runs no GC work, so the last leaver keeps it under the lock: a new
- * window cannot open between the re-enable and the state reset. */
+ * Every pause window in this extension (the JSON parse, the CBOR decode,
+ * the YAML loader) therefore funnels through yep_rb_gc_pause_enter/leave:
+ *
+ *   Ruby < 4.1 (the #else branch): the FIRST entrant disables GC
+ *   (paused_on remembers whether GC was on, so a caller that had disabled
+ *   GC itself keeps it disabled), later entrants ride the open window, and
+ *   the LAST leaver re-enables only when the opener paused it. The
+ *   spinlock guards ONLY the window's state transitions and is never held
+ *   across rb_gc_disable(), because rb_gc_disable() finishes any pending
+ *   incremental marking or lazy sweep through gc_rest(): that call runs
+ *   arbitrary object dfree callbacks, takes Ruby's VM lock, and (when
+ *   incremental marking is pending) enters a Ractor barrier that waits
+ *   for every other Ractor to reach a checkpoint. A Ractor waiting on this
+ *   spinlock never reaches one, and a dfree that re-enters a Yeptris native
+ *   face would wait on the same lock from the same thread — either way the
+ *   process hangs (yeptris-ruby#544). The opener therefore disables the GC
+ *   outside the lock and publishes `open` afterwards; an entrant that joins
+ *   the window before the opener's rb_gc_disable() has returned sees
+ *   `open == 0` and runs the GC-live lane instead of assuming the pause
+ *   (yep_rb_gc_window_open). rb_gc_enable() is a single flag store that
+ *   runs no GC work, so the last leaver keeps it under the lock: a new
+ *   window cannot open between the re-enable and the state reset.
+ *
+ *   Ruby >= 4.1 (the #ifdef branch): the single global window cannot hold
+ *   — its opener disables the OPENER's Ractor and the last leaver,
+ *   whichever Ractor that is, re-enables ITS OWN, leaving the opener's
+ *   hold behind for as long as that Ractor lives (the ubuntu-latest ruby
+ *   4.1 failure of the #544 Ractor spec: the main Ractor opened, a worker
+ *   left last, the main Ractor's GC stayed off). The window is held per
+ *   Ractor through Ractor-local storage instead: each entrant takes its
+ *   own Ractor's hold (rb_gc_disable() outside the lock — no spinlock is
+ *   ever held across it, the #544 rule above holds unchanged), the hold
+ *   keeps automatic GC off in every Ractor while it lasts, and the last
+ *   leaver of each Ractor releases that Ractor's hold. Entries nested or
+ *   sibling-threaded inside one Ractor ride a per-Ractor active count;
+ *   `paused_on` records that the window turned GC off (not a caller's own
+ *   disable) so the release never overrides a caller's hold. A Ractor
+ *   whose rb_gc_disable() observed the flag of an ending window that then
+ *   re-enabled (the generation moved) retries the observation: the
+ *   process-wide enable that raced it cannot leak a stale `paused` claim.
+ */
 #if defined(_MSC_VER)
 #include <intrin.h>
 typedef long yep_gc_lock_t;
@@ -841,7 +882,151 @@ static void yep_gc_lock(yep_gc_lock_t* l) { while (__sync_lock_test_and_set(l, 1
 static void yep_gc_unlock(yep_gc_lock_t* l) { __sync_lock_release(l); }
 #endif
 
-static yep_gc_lock_t yep_gc_win_lock = 0;
+static yep_gc_lock_t yep_gc_win_lock = 0; /* guards only the state transitions */
+
+#ifdef YEP_GC_RACTOR_HOLDS
+
+/* the per-Ractor window state, packed into one Fixnum (31-bit safe):
+ *   active     bits 0..11   (clamped at 4095: nested/sibling entries)
+ *   open       bit 12       (the Ractor's window is published)
+ *   paused_on  bit 13       (this window turned GC off: release re-enables)
+ *   gen        bits 14..29  (bumped on every release; the retry witness) */
+#define YEP_WIN_ACTIVE_BITS 12
+#define YEP_WIN_ACTIVE_MAX ((1L << YEP_WIN_ACTIVE_BITS) - 1)
+#define YEP_WIN_OPEN_BIT 12
+#define YEP_WIN_PAUSED_BIT 13
+#define YEP_WIN_GEN_SHIFT 14
+#define YEP_WIN_GEN_BITS 16
+#define YEP_WIN_MASK(bits) ((1L << (bits)) - 1)
+
+static long yep_gc_win_state_read(void) {
+    VALUE v = Qnil;
+    if (yep_gc_hold_key == NULL) {
+        return 0;
+    }
+    if (rb_ractor_local_storage_value_lookup(yep_gc_hold_key, &v) && FIXNUM_P(v)) {
+        return FIX2LONG(v);
+    }
+    return 0;
+}
+
+static void yep_gc_win_state_write(long st) {
+    if (yep_gc_hold_key != NULL) {
+        rb_ractor_local_storage_value_set(yep_gc_hold_key, LONG2FIX(st));
+    }
+}
+
+/* First entry in this Ractor: the Ractor-local slot is created OUTSIDE
+ * the lock (the first non-main set grows the Ractor's storage table
+ * through xmalloc; the lock is never held across an allocation). */
+static void yep_gc_win_state_init(void) {
+    VALUE v = Qnil;
+    if (yep_gc_hold_key == NULL) {
+        return;
+    }
+    if (!rb_ractor_local_storage_value_lookup(yep_gc_hold_key, &v)) {
+        rb_ractor_local_storage_value_set(yep_gc_hold_key, LONG2FIX(0));
+    }
+}
+
+/* Returns 1 when this call opened THIS Ractor's window. This Ractor's GC
+ * hold is already taken when it returns (rb_gc_disable() ran first, and
+ * `open` is published after it — every joiner of this Ractor rides that
+ * state, a joiner arriving earlier sees open == 0 and runs GC-live). */
+int yep_rb_gc_pause_enter(void) {
+    yep_gc_win_state_init();
+    for (;;) {
+        long gen0;
+        int turned_off;
+        long st;
+        long active;
+        long gen;
+        int open;
+        int paused_on;
+        int owner;
+        yep_gc_lock(&yep_gc_win_lock);
+        gen0 = (yep_gc_win_state_read() >> YEP_WIN_GEN_SHIFT) & YEP_WIN_MASK(YEP_WIN_GEN_BITS);
+        yep_gc_unlock(&yep_gc_win_lock);
+        /* this Ractor's hold; rb_gc_disable() may gc_rest() this Ractor's
+         * objspace and must never run under the lock (the #544 rule) */
+        turned_off = (rb_gc_disable() == Qfalse);
+        yep_gc_lock(&yep_gc_win_lock);
+        st = yep_gc_win_state_read();
+        active = st & YEP_WIN_MASK(YEP_WIN_ACTIVE_BITS);
+        gen = (st >> YEP_WIN_GEN_SHIFT) & YEP_WIN_MASK(YEP_WIN_GEN_BITS);
+        open = (int)((st >> YEP_WIN_OPEN_BIT) & 1);
+        paused_on = (int)((st >> YEP_WIN_PAUSED_BIT) & 1);
+        if (!turned_off && active == 0 && gen != gen0) {
+            /* an ending window re-enabled after our disable observed its
+             * flag: the observation is stale, take our own hold again */
+            yep_gc_unlock(&yep_gc_win_lock);
+            continue;
+        }
+        owner = (active == 0);
+        if (active < YEP_WIN_ACTIVE_MAX) {
+            active++;
+        }
+        if (turned_off) {
+            paused_on = 1;
+        }
+        if (owner) {
+            open = 1;
+        }
+        yep_gc_win_state_write(active | ((long)open << YEP_WIN_OPEN_BIT) |
+                               ((long)paused_on << YEP_WIN_PAUSED_BIT) |
+                               (gen << YEP_WIN_GEN_SHIFT));
+        yep_gc_unlock(&yep_gc_win_lock);
+        return owner;
+    }
+}
+
+/* 1 while THIS Ractor's window is published (the entrant that turned the
+ * hold on); 0 before any entry or while the Ractor's own opener is still
+ * inside rb_gc_disable(). A joiner that reads 0 runs the GC-live lane. */
+int yep_rb_gc_window_open(void) {
+    long st;
+    yep_gc_lock(&yep_gc_win_lock);
+    st = yep_gc_win_state_read();
+    yep_gc_unlock(&yep_gc_win_lock);
+    return (int)((st >> YEP_WIN_OPEN_BIT) & 1);
+}
+
+void yep_rb_gc_pause_leave(void) {
+    long st;
+    long active;
+    long gen;
+    int open;
+    int paused_on;
+    yep_gc_lock(&yep_gc_win_lock);
+    st = yep_gc_win_state_read();
+    active = st & YEP_WIN_MASK(YEP_WIN_ACTIVE_BITS);
+    gen = (st >> YEP_WIN_GEN_SHIFT) & YEP_WIN_MASK(YEP_WIN_GEN_BITS);
+    open = (int)((st >> YEP_WIN_OPEN_BIT) & 1);
+    paused_on = (int)((st >> YEP_WIN_PAUSED_BIT) & 1);
+    if (active == 0) {
+        yep_gc_unlock(&yep_gc_win_lock);
+        return;
+    }
+    active--;
+    if (active == 0) {
+        /* the Ractor's last leaver: reset the state, bump the generation
+         * (the retry witness), release this Ractor's hold — a flag store
+         * plus the holder count, no GC work, safe under the lock */
+        gen = (gen + 1) & YEP_WIN_MASK(YEP_WIN_GEN_BITS);
+        yep_gc_win_state_write(gen << YEP_WIN_GEN_SHIFT);
+        if (paused_on) {
+            rb_gc_enable();
+        }
+    } else {
+        yep_gc_win_state_write(active | ((long)open << YEP_WIN_OPEN_BIT) |
+                               ((long)paused_on << YEP_WIN_PAUSED_BIT) |
+                               (gen << YEP_WIN_GEN_SHIFT));
+    }
+    yep_gc_unlock(&yep_gc_win_lock);
+}
+
+#else /* Ruby < 4.1: the one process-wide flag */
+
 static int yep_gc_win_active = 0;
 static int yep_gc_win_paused_on = 0;
 static int yep_gc_win_open = 0;
@@ -887,6 +1072,8 @@ void yep_rb_gc_pause_leave(void) {
     }
     yep_gc_unlock(&yep_gc_win_lock);
 }
+
+#endif /* YEP_GC_RACTOR_HOLDS */
 
 static void jr_release(jr* j) {
     if (j->holder != Qnil) {
