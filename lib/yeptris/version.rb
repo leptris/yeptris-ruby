@@ -6,5 +6,5 @@ module Yeptris
   # the gemspec reads it as text (it cannot require the library before
   # dependencies install). Lockstep scheme: {engine-semver}.{binding-patch}
   # — 0.6.126.1 corresponds to engine release v0.6.126.
-  VERSION = "0.6.127.0".freeze
+  VERSION = "0.6.128.0".freeze
 end
