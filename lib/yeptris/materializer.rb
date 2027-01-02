@@ -15,7 +15,7 @@ module Yeptris
     RECORD_SIZE = 44 # YeptrisEventRecord layout (events.h, ABI-pinned;
                      # #179 added end_line/end_col in the 0.6.19 window)
     FIELDS = 14      # unpacked values per record
-    RECORD_UNPACK = "C4V10" # type/style/flags/tag_id, line..tag_len
+    RECORD_UNPACK = ::Yeptris::FFI::EVENT_RECORD_UNPACK # type/style/flags/tag_id, line..tag_len
 
     STREAM_START = 1
     STREAM_END = 2
@@ -266,7 +266,7 @@ module Yeptris
     # order — Psych load-time semantics.
     #
     # flat: one Integer per unpack field, 14 per record (RECORD_UNPACK
-    # = C4V10): 0 type, 1 style, 2 flags, 3 tag_id, 4 line, 5 col,
+    # = C4I10): 0 type, 1 style, 2 flags, 3 tag_id, 4 line, 5 col,
     # 6 end_line, 7 end_col (#179), 8 value_off, 9 value_len,
     # 10 anchor_off, 11 anchor_len, 12 tag_off, 13 tag_len.
     def walk(flat, arena)

@@ -195,7 +195,7 @@ module Yeptris
       # ten uint32 fields (line col end_line end_col, value/anchor/tag
       # off+len). 44 bytes; the bindings mirror the layout.
       RECORD_SIZE = 44
-      RECORD_UNPACK = "C4V10"
+      RECORD_UNPACK = ::Yeptris::FFI::EVENT_RECORD_UNPACK
 
       # YEPTRIS_EF_* flag bits.
       EF_FLOW = 1

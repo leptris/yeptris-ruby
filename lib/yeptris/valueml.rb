@@ -63,8 +63,9 @@ module Yeptris
 
     FIELDS = 7
     VALUE_SIZE = 24
-    # kind, tag, is_key, b | off, len | pad4 | payload (INT/FLOAT bits)
-    UNPACK = "C4V2x4q<"
+    # kind, tag, is_key, b | off, len | pad4 | payload (INT/FLOAT bits).
+    # NATIVE byte order (host memory, never little-endian — s390x).
+    UNPACK = ::Yeptris::FFI::VALUE_UNPACK
 
     module_function
 
@@ -129,9 +130,12 @@ module Yeptris
         tags = mem.get_pointer(col_off[:tags]).read_bytes(n).unpack("C*")
         ikeys = mem.get_pointer(col_off[:is_keys]).read_bytes(n).unpack("C*")
         bools = mem.get_pointer(col_off[:bools]).read_bytes(n).unpack("C*")
-        offs = mem.get_pointer(col_off[:offs]).read_bytes(n * 4).unpack("V*")
-        lens = mem.get_pointer(col_off[:lens]).read_bytes(n * 4).unpack("V*")
-        pays = mem.get_pointer(col_off[:payloads]).read_bytes(n * 8).unpack("q<*")
+        offs = mem.get_pointer(col_off[:offs]).read_bytes(n * 4)
+                  .unpack("#{FFI::NATIVE_U32}*")
+        lens = mem.get_pointer(col_off[:lens]).read_bytes(n * 4)
+                  .unpack("#{FFI::NATIVE_U32}*")
+        pays = mem.get_pointer(col_off[:payloads]).read_bytes(n * 8)
+                  .unpack("#{FFI::NATIVE_I64}*")
         arena_bytes = mem.get_pointer(col_off[:arena]).read_bytes(
           FFI.read_c_size_t(mem, col_off[:arena_len])
         )
@@ -223,7 +227,7 @@ module Yeptris
           # word, or sexagesimal ':') — exponent-only forms are
           # Strings even when the compat tag says FLOAT
           v = if !compat || text.include?(".") || text.include?(":") || text.start_with?(".")
-                [flat[i + P64]].pack("q<").unpack1("E")
+                [flat[i + P64]].pack(::Yeptris::FFI::NATIVE_I64).unpack1(::Yeptris::FFI::NATIVE_F64)
               else
                 text
               end
@@ -373,7 +377,7 @@ module Yeptris
         when V_FLOAT
           text = arena.byteslice(offs[i], lens[i])
           v = if !compat || text.include?(".") || text.include?(":") || text.start_with?(".")
-                [pays[i]].pack("q<").unpack1("E")
+                [pays[i]].pack(::Yeptris::FFI::NATIVE_I64).unpack1(::Yeptris::FFI::NATIVE_F64)
               else
                 text
               end

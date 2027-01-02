@@ -368,9 +368,9 @@ module Yeptris
       end
 
       # container entries are constant bytes — no pack per op
-      MAP_ENTRY = [Yeptris::FFI::BUILD_MAP, 0, 0, 0].pack("CCx2VV").freeze
-      SEQ_ENTRY = [Yeptris::FFI::BUILD_SEQ, 0, 0, 0].pack("CCx2VV").freeze
-      END_ENTRY = [Yeptris::FFI::BUILD_END, 0, 0, 0].pack("CCx2VV").freeze
+      MAP_ENTRY = [Yeptris::FFI::BUILD_MAP, 0, 0, 0].pack(Yeptris::FFI::BUILD_ENTRY_UNPACK).freeze
+      SEQ_ENTRY = [Yeptris::FFI::BUILD_SEQ, 0, 0, 0].pack(Yeptris::FFI::BUILD_ENTRY_UNPACK).freeze
+      END_ENTRY = [Yeptris::FFI::BUILD_END, 0, 0, 0].pack(Yeptris::FFI::BUILD_ENTRY_UNPACK).freeze
       CONT_ENTRY = { Yeptris::FFI::BUILD_MAP => MAP_ENTRY,
                      Yeptris::FFI::BUILD_SEQ => SEQ_ENTRY,
                      Yeptris::FFI::BUILD_END => END_ENTRY }.freeze
@@ -412,7 +412,7 @@ module Yeptris
         # one pack per SCALAR; containers reuse frozen constants
         emit = lambda do |op, style, o, len|
           parts << (o.zero? && len.zero? && style.zero? ? CONT_ENTRY[op] :
-                      [op, style, o, len].pack("CCx2VV"))
+                      [op, style, o, len].pack(Yeptris::FFI::BUILD_ENTRY_UNPACK))
         end
         place(obj, emit, blob, off, {}, merge_tag)
         buf = ::FFI::MemoryPointer.from_string(parts.join)
