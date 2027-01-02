@@ -9,6 +9,27 @@ module Yeptris
   module FFI
     extend ::FFI::Library
 
+    # ---- native-memory read formats (the host-endianness boundary) ----
+    #
+    # C arrays and structs read straight out of an FFI pointer are in
+    # the HOST's byte order. The little-endian directives (V = uint32
+    # LE, q< = int64 LE, E = double LE) misread every field on a
+    # big-endian host (s390x): the YAML value columns read as empty
+    # spans and JSON tape/plan columns as garbage. The NATIVE
+    # directives follow the host's byte order and keep fixed widths on
+    # every platform (unlike l/L, whose width follows the C long):
+    # I = 32-bit unsigned, q = 64-bit signed, d = IEEE-754 double.
+    NATIVE_U32 = "I"
+    NATIVE_I64 = "q"
+    NATIVE_F64 = "d"
+    # events.h YeptrisEventRecord: 4 flag bytes + 10 uint32 fields (44 B)
+    EVENT_RECORD_UNPACK = "C4I10"
+    # emit.h YeptrisBuildEntry: op, style, reserved(uint16), off, len
+    BUILD_ENTRY_UNPACK = "CCx2II"
+    # values.h YeptrisValue (LP64): 4 kind bytes, off/len (uint32),
+    # 4 pad bytes, payload (int64 / double bits)
+    VALUE_UNPACK = "C4I2x4q"
+
     # The per-OS vendor directory of the platform gem (the org
     # native-layer contract, leptris-ruby#671 clause 1.2): engine
     # binaries under lib/yeptris/vendor/<platform>/. Returns [] on

@@ -196,7 +196,7 @@ module Yeptris
 
       # The bulk columns of a live tape (reached through {Tape#columns}).
       # The *bytes readers are the zero-copy shape — one bulk read each,
-      # little-endian u32 for offs/lens — and the typed Arrays build on
+      # native (host-order) u32 for offs/lens — and the typed Arrays build on
       # them. With the native materializer loaded the typed columns
       # materialize in ONE C call each (the strings decode in C); without
       # it the same reads happen here (identical results, slower).
@@ -243,13 +243,13 @@ module Yeptris
           @kinds_bytes ||= @mem.get_pointer(@off[:kinds]).read_bytes(@count)
         end
 
-        # The offsets column's bytes — ONE bulk read: +count+ little-endian u32.
+        # The offsets column's bytes — ONE bulk read: +count+ native u32.
         def offs_bytes
           ensure_alive!
           @offs_bytes ||= @mem.get_pointer(@off[:offs]).read_bytes(@count * 4)
         end
 
-        # The lengths column's bytes — ONE bulk read: +count+ little-endian u32.
+        # The lengths column's bytes — ONE bulk read: +count+ native u32.
         def lens_bytes
           ensure_alive!
           @lens_bytes ||= @mem.get_pointer(@off[:lens]).read_bytes(@count * 4)
@@ -263,12 +263,12 @@ module Yeptris
 
         # The offsets column (span starts; container links).
         def offs
-          @offs ||= offs_bytes.unpack("V*")
+          @offs ||= offs_bytes.unpack("#{::Yeptris::FFI::NATIVE_U32}*")
         end
 
         # The lengths column (span lengths).
         def lens
-          @lens ||= lens_bytes.unpack("V*")
+          @lens ||= lens_bytes.unpack("#{::Yeptris::FFI::NATIVE_U32}*")
         end
 
         # Every :int record's Integer, in record order (exact Bignums —
@@ -342,8 +342,8 @@ module Yeptris
           ivp = ::FFI::MemoryPointer.new(:int64, n, true)
           dvp = ::FFI::MemoryPointer.new(:double, n, true)
           ::Yeptris::FFI.yeptris_tape_convert(@c, 0, n, ivp, dvp)
-          iv = ivp.read_bytes(n * 8).unpack("q<*")
-          fv = dvp.read_bytes(n * 8).unpack("E*")
+          iv = ivp.read_bytes(n * 8).unpack("#{::Yeptris::FFI::NATIVE_I64}*")
+          fv = dvp.read_bytes(n * 8).unpack("#{::Yeptris::FFI::NATIVE_F64}*")
           exact = !@mem.get_int64(@off[:int_min]).zero?
           ints = []
           floats = []
@@ -370,11 +370,13 @@ module Yeptris
       end
 
       def offs
-        @offs ||= @mem.get_pointer(@off[:offs]).read_bytes(count * 4).unpack("V*")
+        @offs ||= @mem.get_pointer(@off[:offs]).read_bytes(count * 4)
+                   .unpack("#{::Yeptris::FFI::NATIVE_U32}*")
       end
 
       def lens
-        @lens ||= @mem.get_pointer(@off[:lens]).read_bytes(count * 4).unpack("V*")
+        @lens ||= @mem.get_pointer(@off[:lens]).read_bytes(count * 4)
+                   .unpack("#{::Yeptris::FFI::NATIVE_U32}*")
       end
 
       # One bulk convert pass over the number spans (the engine's
@@ -394,8 +396,8 @@ module Yeptris
         expected = kinds.count { |k| k == :int || k == :float || k == :num }
         raise Error, "yeptris: strict tape convert failed (#{rc})" if rc != expected
 
-        @ivals = ivp.read_bytes(n * 8).unpack("q<*")
-        @dvals = dvp.read_bytes(n * 8).unpack("E*")
+        @ivals = ivp.read_bytes(n * 8).unpack("#{::Yeptris::FFI::NATIVE_I64}*")
+        @dvals = dvp.read_bytes(n * 8).unpack("#{::Yeptris::FFI::NATIVE_F64}*")
         # any integer text beyond int64: exact Bignum rebuilds from
         # the spans (the JSON.load parity contract, int_min is the
         # engine's materialize-time discovery)

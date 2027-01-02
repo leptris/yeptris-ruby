@@ -213,15 +213,15 @@ module Yeptris
       off = ::Yeptris::FFI::JSON_TAPE_OFFSET
       n = ::Yeptris::FFI.read_c_size_t(mem, off[:count])
       kinds = mem.get_pointer(off[:kinds]).read_bytes(n).unpack("C*")
-      offs = mem.get_pointer(off[:offs]).read_bytes(n * 4).unpack("V*")
-      lens = mem.get_pointer(off[:lens]).read_bytes(n * 4).unpack("V*")
+      offs = mem.get_pointer(off[:offs]).read_bytes(n * 4).unpack("#{::Yeptris::FFI::NATIVE_U32}*")
+      lens = mem.get_pointer(off[:lens]).read_bytes(n * 4).unpack("#{::Yeptris::FFI::NATIVE_U32}*")
       # v2: parse records number spans only — ONE bulk convert call
       # materializes them (per-number FFI calls would sink the ladder)
       ivp = ::FFI::MemoryPointer.new(:int64, n, true)
       dvp = ::FFI::MemoryPointer.new(:double, n, true)
       ::Yeptris::FFI.yeptris_tape_convert(tape, 0, n, ivp, dvp)
-      vals_i = ivp.read_bytes(n * 8).unpack("q<*")
-      vals_f = dvp.read_bytes(n * 8).unpack("E*")
+      vals_i = ivp.read_bytes(n * 8).unpack("#{::Yeptris::FFI::NATIVE_I64}*")
+      vals_f = dvp.read_bytes(n * 8).unpack("#{::Yeptris::FFI::NATIVE_F64}*")
       # any integer text beyond int64: every INT rebuilds from its span
       # (exact Bignum; JSON.parse parity) — int_min is set by the
       # convert call above
@@ -341,9 +341,12 @@ module Yeptris
       kinds = mem.get_pointer(col_off[:kinds]).read_bytes(n).unpack("C*")
       ikeys = mem.get_pointer(col_off[:is_keys]).read_bytes(n).unpack("C*")
       bools = mem.get_pointer(col_off[:bools]).read_bytes(n).unpack("C*")
-      offs = mem.get_pointer(col_off[:offs]).read_bytes(n * 4).unpack("V*")
-      lens = mem.get_pointer(col_off[:lens]).read_bytes(n * 4).unpack("V*")
-      pays = mem.get_pointer(col_off[:payloads]).read_bytes(n * 8).unpack("q<*")
+      offs = mem.get_pointer(col_off[:offs]).read_bytes(n * 4)
+                .unpack("#{::Yeptris::FFI::NATIVE_U32}*")
+      lens = mem.get_pointer(col_off[:lens]).read_bytes(n * 4)
+                .unpack("#{::Yeptris::FFI::NATIVE_U32}*")
+      pays = mem.get_pointer(col_off[:payloads]).read_bytes(n * 8)
+                .unpack("#{::Yeptris::FFI::NATIVE_I64}*")
       arena_len = ::Yeptris::FFI.read_c_size_t(mem, col_off[:arena_len])
       arena = arena_len.zero? ? +"" : mem.get_pointer(col_off[:arena]).read_bytes(arena_len)
       arena.force_encoding(Encoding::UTF_8)
@@ -392,7 +395,9 @@ module Yeptris
           place(docs, stack, pending_key) { pays[i] }
           pending_key = nil
         when ValueML::V_FLOAT
-          place(docs, stack, pending_key) { [pays[i]].pack("q<").unpack1("E") }
+          place(docs, stack, pending_key) do
+            [pays[i]].pack(::Yeptris::FFI::NATIVE_I64).unpack1(::Yeptris::FFI::NATIVE_F64)
+          end
           pending_key = nil
         when ValueML::V_BOOL
           place(docs, stack, pending_key) { bools[i] == 1 }
@@ -582,9 +587,9 @@ module Yeptris
     end
 
     F = ::Yeptris::FFI
-    MAP_E = [F::BUILD_MAP, 0, 0, 0].pack("CCx2VV").freeze
-    SEQ_E = [F::BUILD_SEQ, 0, 0, 0].pack("CCx2VV").freeze
-    END_E = [F::BUILD_END, 0, 0, 0].pack("CCx2VV").freeze
+    MAP_E = [F::BUILD_MAP, 0, 0, 0].pack(F::BUILD_ENTRY_UNPACK).freeze
+    SEQ_E = [F::BUILD_SEQ, 0, 0, 0].pack(F::BUILD_ENTRY_UNPACK).freeze
+    END_E = [F::BUILD_END, 0, 0, 0].pack(F::BUILD_ENTRY_UNPACK).freeze
     DQ = F::STYLE_DOUBLE_QUOTED
     PL = F::STYLE_PLAIN
     SC_DQ = [F::BUILD_SCALAR, DQ].pack("CCx2").freeze
@@ -626,7 +631,7 @@ module Yeptris
 
     def scalar_json(text, prefix, parts, blob, off)
       text = dump_text(text) # yeptris-ruby#455: the blob is byte-packed; the text must be UTF-8
-      parts << (prefix + [off[0], text.bytesize].pack("VV"))
+      parts << (prefix + [off[0], text.bytesize].pack("#{F::NATIVE_U32}#{F::NATIVE_U32}"))
       blob << text
       off[0] += text.bytesize
     end

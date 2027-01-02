@@ -267,21 +267,26 @@ class Yeptris::JSON::Descriptor
       has_nulls = nulls.include?(1)
       case kind
       when 0 # int: the unpacked lane IS the column when no nulls
-        ints = ::Yeptris::FFI.yeptris_plan_result_ints(raw, c).read_bytes(rows * 8).unpack("q<*")
+        ints = ::Yeptris::FFI.yeptris_plan_result_ints(raw, c).read_bytes(rows * 8)
+                 .unpack("#{::Yeptris::FFI::NATIVE_I64}*")
         return ints unless has_nulls
 
         Array.new(rows) { |i| nulls[i] == 1 ? nil : ints[i] }
       when 1
-        floats = ::Yeptris::FFI.yeptris_plan_result_floats(raw, c).read_bytes(rows * 8).unpack("E*")
+        floats = ::Yeptris::FFI.yeptris_plan_result_floats(raw, c).read_bytes(rows * 8)
+                   .unpack("#{::Yeptris::FFI::NATIVE_F64}*")
         return floats unless has_nulls
 
         Array.new(rows) { |i| nulls[i] == 1 ? nil : floats[i] }
       when 3 # bool: 0/1 → false/true (always maps)
-        ints = ::Yeptris::FFI.yeptris_plan_result_ints(raw, c).read_bytes(rows * 8).unpack("q<*")
+        ints = ::Yeptris::FFI.yeptris_plan_result_ints(raw, c).read_bytes(rows * 8)
+                 .unpack("#{::Yeptris::FFI::NATIVE_I64}*")
         Array.new(rows) { |i| nulls[i] == 1 ? nil : ints[i] == 1 }
       else # str: spans into the source, escapes decoded on the Ruby side
-        offs = ::Yeptris::FFI.yeptris_plan_result_str_offs(raw, c).read_bytes(rows * 4).unpack("V*")
-        lens = ::Yeptris::FFI.yeptris_plan_result_str_lens(raw, c).read_bytes(rows * 4).unpack("V*")
+        offs = ::Yeptris::FFI.yeptris_plan_result_str_offs(raw, c).read_bytes(rows * 4)
+                 .unpack("#{::Yeptris::FFI::NATIVE_U32}*")
+        lens = ::Yeptris::FFI.yeptris_plan_result_str_lens(raw, c).read_bytes(rows * 4)
+                 .unpack("#{::Yeptris::FFI::NATIVE_U32}*")
         decode = ::Yeptris::JSON.method(:decode_span)
         Array.new(rows) { |i| nulls[i] == 1 ? nil : decode.call(src, offs[i], lens[i]) }
       end

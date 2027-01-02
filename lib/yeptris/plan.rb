@@ -244,7 +244,7 @@ module Yeptris
         return [] if n.zero?
 
         vals = ::Yeptris::FFI.yeptris_plan_result_ints(@c_ptr, col)
-                .read_bytes(n * 8).unpack("q<*")
+                .read_bytes(n * 8).unpack("#{::Yeptris::FFI::NATIVE_I64}*")
         return vals unless nulls.include?(1)
 
         Array.new(n) { |i| nulls[i] == 1 ? nil : vals[i] }
@@ -258,7 +258,7 @@ module Yeptris
         return [] if n.zero?
 
         vals = ::Yeptris::FFI.yeptris_plan_result_ints(@c_ptr, col)
-                .read_bytes(n * 8).unpack("q<*")
+                .read_bytes(n * 8).unpack("#{::Yeptris::FFI::NATIVE_I64}*")
         Array.new(n) { |i| nulls[i] == 1 ? nil : vals[i] == 1 }
       end
 
@@ -268,7 +268,7 @@ module Yeptris
         return [] if n.zero?
 
         vals = ::Yeptris::FFI.yeptris_plan_result_floats(@c_ptr, col)
-                .read_bytes(n * 8).unpack("E*")
+                .read_bytes(n * 8).unpack("#{::Yeptris::FFI::NATIVE_F64}*")
         return vals unless nulls.include?(1)
 
         Array.new(n) { |i| nulls[i] == 1 ? nil : vals[i] }
@@ -298,9 +298,9 @@ module Yeptris
         else
           decode = ::Yeptris::JSON.method(:decode_span)
           offs = ::Yeptris::FFI.yeptris_plan_result_str_offs(@c_ptr, col)
-                  .read_bytes(n * 4).unpack("V*")
+                  .read_bytes(n * 4).unpack("#{::Yeptris::FFI::NATIVE_U32}*")
           lens = ::Yeptris::FFI.yeptris_plan_result_str_lens(@c_ptr, col)
-                  .read_bytes(n * 4).unpack("V*")
+                  .read_bytes(n * 4).unpack("#{::Yeptris::FFI::NATIVE_U32}*")
           Array.new(n) { |i| nulls[i] == 1 ? nil : decode.call(@src, offs[i], lens[i]) }
         end
       end

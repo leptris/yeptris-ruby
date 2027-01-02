@@ -50,9 +50,9 @@ RSpec.describe "Marshal fast path" do
       tags = cols[:tags].read_bytes(n).unpack("C*")
       ikeys = cols[:is_keys].read_bytes(n).unpack("C*")
       bools = cols[:bools].read_bytes(n).unpack("C*")
-      offs = cols[:offs].read_bytes(n * 4).unpack("V*")
-      lens = cols[:lens].read_bytes(n * 4).unpack("V*")
-      pays = cols[:payloads].read_bytes(n * 8).unpack("q<*")
+      offs = cols[:offs].read_bytes(n * 4).unpack("#{Yeptris::FFI::NATIVE_U32}*")
+      lens = cols[:lens].read_bytes(n * 4).unpack("#{Yeptris::FFI::NATIVE_U32}*")
+      pays = cols[:payloads].read_bytes(n * 8).unpack("#{Yeptris::FFI::NATIVE_I64}*")
       arena = cols[:arena].read_bytes(cols[:arena_len]).force_encoding(Encoding::UTF_8)
       Yeptris::ValueML.walk_columns(kinds, tags, ikeys, bools, offs, lens, pays, arena)
     ensure

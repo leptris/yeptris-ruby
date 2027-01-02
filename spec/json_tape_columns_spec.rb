@@ -57,15 +57,15 @@ RSpec.describe "Yeptris::JSON::Tape#columns (yeptris-ruby#445)" do
       expect(cols.kinds_bytes.bytesize).to eq(tape.count)
       expect(cols.kinds_bytes.unpack("C*")).to eq(cols.kinds)
       expect(cols.offs_bytes.bytesize).to eq(tape.count * 4)
-      expect(cols.offs_bytes.unpack("V*")).to eq(cols.offs)
-      expect(cols.lens_bytes.unpack("V*")).to eq(cols.lens)
+      expect(cols.offs_bytes.unpack("#{Yeptris::FFI::NATIVE_U32}*")).to eq(cols.offs)
+      expect(cols.lens_bytes.unpack("#{Yeptris::FFI::NATIVE_U32}*")).to eq(cols.lens)
       cols
     ensure
       tape.free
     end
   end
 
-  it "reads the raw columns as the engine laid them out (little-endian u32 offs/lens)" do
+  it "reads the raw columns as the engine laid them out (native u32 offs/lens)" do
     src = '{"b":"xy"}'
     tape = Yeptris::JSON::Tape.parse(src)
     cols = tape.columns
