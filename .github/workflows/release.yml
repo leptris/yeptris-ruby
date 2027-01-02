@@ -74,7 +74,7 @@ jobs:
 
       - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: '3.3'
+          ruby-version: '4.1'
 
       - name: Resolve the release version
         id: version
@@ -266,7 +266,7 @@ jobs:
 
       - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: '3.3'
+          ruby-version: '4.1'
 
       - uses: actions/download-artifact@v8
         if: needs.build.result == 'success'
