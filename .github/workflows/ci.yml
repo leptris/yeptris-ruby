@@ -13,12 +13,13 @@ concurrency:
 jobs:
   # #201: 15 spec legs per PR queue-starve the run past an hour. PRs
   # ride a 6-leg subset covering EVERY OS family (linux amd64+arm64,
-  # macos arm64, windows amd64+arm64) plus the 3.0 floor and 4.1
-  # ceiling sentinels;
-  # the full sweep — in-between ruby minors, intel, the c_main
-  # evidence row, and the 4.1 legs (Windows included since
-  # RubyInstaller-4.1.0-1, yeptris-ruby#526) — runs at the merge (main push), and the release
-  # train's published-gem smoke re-proves the shipped matrix.
+  # macos arm64, windows amd64+arm64) on the DEFAULT Ruby 4.1, plus
+  # the 3.0 floor sentinel;
+  # the full sweep — compatibility legs for the older minors (3.1-4.0),
+  # intel, the c_main evidence row, and the 4.1 legs (Windows included
+  # since RubyInstaller-4.1.0-1, yeptris-ruby#526) — runs at the merge
+  # (main push), and the release train's published-gem smoke re-proves
+  # the shipped matrix.
   spec-matrix:
     runs-on: ubuntu-latest
     outputs:
@@ -27,9 +28,9 @@ jobs:
       - id: m
         run: |
           if [ "${{ github.event_name }}" = "push" ]; then
-            echo 'matrix={"include":[{"os":"ubuntu-latest","ruby":"3.4"},{"os":"macos-latest","ruby":"3.4"},{"os":"ubuntu-latest","ruby":"3.0"},{"os":"windows-latest","ruby":"3.3"},{"os":"windows-latest","ruby":"3.4"},{"os":"windows-latest","ruby":"4.0"},{"os":"windows-latest","ruby":"4.1"},{"os":"macos-15-intel","ruby":"3.4"},{"os":"ubuntu-latest","ruby":"3.3"},{"os":"ubuntu-latest","ruby":"4.0"},{"os":"ubuntu-latest","ruby":"4.1"},{"os":"macos-latest","ruby":"4.1"},{"os":"ubuntu-24.04-arm","ruby":"4.1"},{"os":"ubuntu-24.04-arm","ruby":"3.4"},{"os":"windows-11-arm","ruby":"3.4"},{"os":"windows-11-arm","ruby":"4.1"},{"os":"ubuntu-latest","ruby":"3.1"},{"os":"ubuntu-latest","ruby":"3.2"},{"os":"ubuntu-latest","ruby":"3.4","c_main":true}]}' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"os":"ubuntu-latest","ruby":"4.1"},{"os":"macos-latest","ruby":"4.1"},{"os":"ubuntu-latest","ruby":"3.0"},{"os":"windows-latest","ruby":"3.3"},{"os":"windows-latest","ruby":"3.4"},{"os":"windows-latest","ruby":"4.0"},{"os":"windows-latest","ruby":"4.1"},{"os":"macos-15-intel","ruby":"4.1"},{"os":"ubuntu-latest","ruby":"3.3"},{"os":"ubuntu-latest","ruby":"4.0"},{"os":"ubuntu-24.04-arm","ruby":"4.1"},{"os":"ubuntu-24.04-arm","ruby":"3.4"},{"os":"windows-11-arm","ruby":"3.4"},{"os":"windows-11-arm","ruby":"4.1"},{"os":"ubuntu-latest","ruby":"3.1"},{"os":"ubuntu-latest","ruby":"3.2"},{"os":"ubuntu-latest","ruby":"4.1","c_main":true}]}' >> "$GITHUB_OUTPUT"
           else
-            echo 'matrix={"include":[{"os":"ubuntu-latest","ruby":"3.4"},{"os":"macos-latest","ruby":"3.4"},{"os":"ubuntu-latest","ruby":"3.0"},{"os":"ubuntu-latest","ruby":"4.1"},{"os":"windows-latest","ruby":"3.4"},{"os":"ubuntu-24.04-arm","ruby":"3.4"},{"os":"windows-11-arm","ruby":"3.4"}]}' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"os":"ubuntu-latest","ruby":"4.1"},{"os":"macos-latest","ruby":"4.1"},{"os":"ubuntu-latest","ruby":"3.0"},{"os":"windows-latest","ruby":"4.1"},{"os":"ubuntu-24.04-arm","ruby":"4.1"},{"os":"windows-11-arm","ruby":"4.1"}]}' >> "$GITHUB_OUTPUT"
           fi
 
   spec:
@@ -201,7 +202,7 @@ jobs:
           # per-arch defaults (TODO.restructure/35): x86_64-linux ->
           # disable; darwin/arm64 -> none. GATED at 1.05.
           - os: ubuntu-latest
-            ruby: "3.4"
+            ruby: "4.1"
             gc_mode: disable
             ins_mode: bulk
             # Re-baselined 2026-09-13 (issue #74 investigation): the
@@ -215,36 +216,36 @@ jobs:
             gate: "1.20"
             gated: true
           - os: macos-latest
-            ruby: "3.4"
+            ruby: "4.1"
             gc_mode: none
             ins_mode: bulk
             gated: true
           # off-default evidence rows (ungated)
           - os: ubuntu-latest
-            ruby: "3.4"
+            ruby: "4.1"
             gc_mode: none
             ins_mode: bulk
             gated: false
           - os: macos-latest
-            ruby: "3.4"
+            ruby: "4.1"
             gc_mode: disable
             ins_mode: bulk
             gated: false
           - os: ubuntu-latest
-            ruby: "3.4"
+            ruby: "4.1"
             gc_mode: disable
             ins_mode: aset
             gated: false
           # shape rows (TODO.restructure/39): embedded small arrays
           # + exact-capacity hashes vs capa(8)-up-front
           - os: ubuntu-latest
-            ruby: "3.4"
+            ruby: "4.1"
             gc_mode: disable
             ins_mode: bulk
             shape_mode: natural
             gated: false
           - os: macos-latest
-            ruby: "3.4"
+            ruby: "4.1"
             gc_mode: none
             ins_mode: bulk
             shape_mode: natural
@@ -252,12 +253,12 @@ jobs:
           # adaptive (yeptris-ruby#473): the pause with the heap bounded,
           # opt-in — evidence rows on both platforms
           - os: ubuntu-latest
-            ruby: "3.4"
+            ruby: "4.1"
             gc_mode: adaptive
             ins_mode: bulk
             gated: false
           - os: macos-latest
-            ruby: "3.4"
+            ruby: "4.1"
             gc_mode: adaptive
             ins_mode: bulk
             gated: false
@@ -344,6 +345,11 @@ jobs:
           # install under vendor/bundle, not GEM_HOME) — the ffi runtime
           # the load ladder needs goes into the shared home explicitly.
           gem install ffi --no-document
+          # the calibrated oracle: json 2.9.1 (the 2.9-line parse baseline
+          # the GATE is calibrated against). Ruby 4.1's default gem is
+          # json 3.x, which parses faster and would tighten the ratio, so
+          # the oracle rides the shared home like ffi.
+          gem install json -v 2.9.1 --no-document
           # plain ruby: the benchmark activates its calibrated json oracle
           # itself (a second bundle cannot resolve under the frozen cache)
           ruby benchmark/json_profile.rb 200
@@ -381,7 +387,7 @@ jobs:
       - name: Set up Ruby
         uses: ruby/setup-ruby@v1
         with:
-          ruby-version: "3.4"
+          ruby-version: "4.1"
           bundler-cache: true
 
       - name: Run the profile
